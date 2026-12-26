@@ -1,26 +1,61 @@
 // 注：MVP 1~2 阶段保留控制台输出与 Ctrl+C 卸载信号以便真机实测诊断；
 // 待阶段三（MVP 3）接入系统托盘退出菜单后，再启用 windows_subsystem = "windows" 隐藏控制台。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use dozewall_core::coordinator::WallpaperCoordinator;
 use dozewall_core::ipc::{DaemonResponse, UiToDaemonCommand};
 use dozewall_core::model::{DisplayId, PowerPolicy, ScaleMode, WallpaperAsset, WallpaperKind};
+use dozewall_core::traits::RendererEventKind;
 use dozewall_platform_win::create_windows_backend;
 use dozewall_platform_win::desktop_host::WinDesktopInjectionMode;
 use dozewall_platform_win::runtime::{WinDesktopEvent, WinProcessGuard, run_event_loop};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForcedMediaType {
+    Auto,
+    Image,
+    Video,
+}
+
 struct CliArgs {
-    image_path: Option<PathBuf>,
+    media_path: Option<PathBuf>,
     scale_mode: ScaleMode,
+    volume_percent: u8,
+    forced_type: ForcedMediaType,
     target_display_index: Option<u32>,
     show_help: bool,
 }
 
+fn detect_wallpaper_kind(path: &Path, forced: ForcedMediaType, volume_percent: u8) -> WallpaperKind {
+    match forced {
+        ForcedMediaType::Image => WallpaperKind::StaticImage,
+        ForcedMediaType::Video => WallpaperKind::Video { volume_percent },
+        ForcedMediaType::Auto => {
+            let is_video_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "wmv"
+                    )
+                });
+            if is_video_ext {
+                WallpaperKind::Video { volume_percent }
+            } else {
+                WallpaperKind::StaticImage
+            }
+        }
+    }
+}
+
 fn parse_cli_args() -> Result<CliArgs, String> {
-    let mut image_path: Option<PathBuf> = None;
+    let mut media_path: Option<PathBuf> = None;
     let mut scale_mode = ScaleMode::Fill;
+    let mut volume_percent = 0u8;
+    let mut forced_type = ForcedMediaType::Auto;
     let mut target_display_index: Option<u32> = None;
     let mut show_help = false;
 
@@ -31,6 +66,19 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             "--fill" => scale_mode = ScaleMode::Fill,
             "--fit" => scale_mode = ScaleMode::Fit,
             "--stretch" => scale_mode = ScaleMode::Stretch,
+            "--video" => forced_type = ForcedMediaType::Video,
+            "--image" => forced_type = ForcedMediaType::Image,
+            "--volume" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--volume 参数后需要提供 0~100 的音量整数".to_string())?;
+                let vol: u8 = raw
+                    .parse()
+                    .ok()
+                    .filter(|&v| v <= 100)
+                    .ok_or_else(|| format!("无效的音量百分比: {raw}（范围 0~100）"))?;
+                volume_percent = vol;
+            }
             "--display" => {
                 let raw = args
                     .next()
@@ -46,35 +94,39 @@ fn parse_cli_args() -> Result<CliArgs, String> {
                 return Err(format!("未知的命令行选项: {other}"));
             }
             path_str => {
-                if image_path.is_some() {
+                if media_path.is_some() {
                     return Err("一次只能传入一个壁纸文件路径".to_string());
                 }
-                image_path = Some(PathBuf::from(path_str));
+                media_path = Some(PathBuf::from(path_str));
             }
         }
     }
 
     Ok(CliArgs {
-        image_path,
+        media_path,
         scale_mode,
+        volume_percent,
+        forced_type,
         target_display_index,
         show_help,
     })
 }
 
 fn print_usage() {
-    println!("DozeWall 后台守护程序 (MVP 1.1 - Windows 硬件屏幕绑定与双模式桌面挂载)");
+    println!("DozeWall 后台守护程序 (MVP 2 - Windows 原生硬件视频解码与双模式桌面挂载)");
     println!();
     println!("用法:");
-    println!("  dozewalld                           仅探测并列出当前所有物理显示器及硬件身份");
-    println!("  dozewalld <图片路径> [选项]          将图片按硬件设备身份绑定到桌面图标后方");
+    println!("  dozewalld                              仅探测并列出当前所有物理显示器及硬件身份");
+    println!("  dozewalld <图片或视频路径> [选项]      自动识别静态图片或动态视频并挂载至桌面图标后方");
     println!();
     println!("选项:");
-    println!("  --fill                              等比居中裁剪铺满屏幕（默认）");
-    println!("  --fit                               等比完整居中显示（边缘留纯黑边）");
-    println!("  --stretch                           拉伸铺满屏幕");
-    println!("  --display <编号>                    仅应用到对应展示编号的屏幕（默认铺满全部屏幕）");
-    println!("  -h, --help                          查看帮助说明");
+    println!("  --fill                                 等比居中裁剪铺满屏幕（默认）");
+    println!("  --fit                                  等比完整居中显示（边缘留纯黑边）");
+    println!("  --stretch                              拉伸铺满屏幕");
+    println!("  --volume <0~100>                       视频壁纸音量百分比（默认 0 静音，省去音频管线开销）");
+    println!("  --display <编号>                       仅应用到对应展示编号的屏幕（默认铺满全部屏幕）");
+    println!("  --video / --image                      强制按动态视频或静态图片模式加载");
+    println!("  -h, --help                             查看帮助说明");
 }
 
 fn main() -> ExitCode {
@@ -136,12 +188,11 @@ fn main() -> ExitCode {
         );
     }
 
-    let Some(image_path) = cli.image_path else {
-        println!("\n未传入图片路径。提示：传入本地图片路径即可测试桌面夹层挂载（详见 --help）。");
+    let Some(media_path) = cli.media_path else {
+        println!("\n未传入壁纸路径。提示：传入本地图片或 MP4 视频路径即可测试桌面挂载（详见 --help）。");
         return ExitCode::SUCCESS;
     };
 
-    // 将面向人类易读的展示序号解析为稳定的硬件设备身份 DisplayId，且单屏失败不中断其他屏幕
     let target_ids: Vec<(u32, DisplayId)> = if let Some(only_idx) = cli.target_display_index {
         let Some(matched) = displays
             .iter()
@@ -158,30 +209,32 @@ fn main() -> ExitCode {
             .collect()
     };
 
+    let kind = detect_wallpaper_kind(&media_path, cli.forced_type, cli.volume_percent);
+    let is_video = matches!(kind, WallpaperKind::Video { .. });
     let asset = WallpaperAsset {
-        path: image_path,
-        kind: WallpaperKind::StaticImage,
+        path: media_path,
+        kind,
         scale_mode: cli.scale_mode,
     };
 
-    let mut mounted_count = 0usize;
+    let mut accepted_count = 0usize;
     for (idx, id) in target_ids {
         match coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
             display_id: id.clone(),
             asset: asset.clone(),
         }) {
             DaemonResponse::Ack => {
-                mounted_count += 1;
+                accepted_count += 1;
             }
             DaemonResponse::Error { reason } => {
-                eprintln!("屏幕 #{idx} ({id}) 挂载壁纸失败: {reason}");
+                eprintln!("屏幕 #{idx} ({id}) 提交壁纸失败: {reason}");
             }
             DaemonResponse::Status { .. } => {}
         }
     }
 
-    if mounted_count == 0 {
-        eprintln!("所有目标屏幕均挂载失败，已取消后台驻留。");
+    if accepted_count == 0 {
+        eprintln!("所有目标屏幕均加载失败，已取消后台驻留。");
         let _ = coordinator.handle_command(UiToDaemonCommand::ShutdownDaemon);
         return ExitCode::FAILURE;
     }
@@ -197,10 +250,17 @@ fn main() -> ExitCode {
     };
 
     println!("桌面夹层挂载模式: {mode_label}");
-    println!(
-        "壁纸已绑定到 {mounted_count} 块屏幕（缩放模式: {:?}）。按 Ctrl + C 可卸载并恢复原系统桌面。",
-        cli.scale_mode
-    );
+    if is_video {
+        println!(
+            "正在异步初始化显卡硬件视频引擎（目标屏幕: {accepted_count} 块，缩放: {:?}，音量: {}%）...",
+            cli.scale_mode, cli.volume_percent
+        );
+    } else {
+        println!(
+            "静态高清壁纸已绑定到 {accepted_count} 块屏幕（缩放模式: {:?}）。按 Ctrl + C 可卸载并恢复原系统桌面。",
+            cli.scale_mode
+        );
+    }
 
     let loop_res = run_event_loop(|event| match event {
         WinDesktopEvent::ShellRestarted => {
@@ -211,6 +271,23 @@ fn main() -> ExitCode {
         WinDesktopEvent::DisplayLayoutChanged => {
             if let Err(err) = coordinator.on_display_layout_changed() {
                 eprintln!("屏幕布局变化后部分屏幕调整失败: {err}");
+            }
+        }
+        WinDesktopEvent::MediaEngineNotification => {
+            let events = coordinator.renderer_mut().drain_async_events();
+            for ev in events {
+                match &ev.kind {
+                    RendererEventKind::Ready => {
+                        println!(
+                            "硬件视频壁纸已就绪并开始循环播放 [屏幕: {}]（按 Ctrl + C 可卸载恢复原桌面）",
+                            ev.display_id
+                        );
+                    }
+                    RendererEventKind::Failed { reason } => {
+                        eprintln!("硬件视频壁纸加载或播放失败 [屏幕: {}]: {reason}", ev.display_id);
+                    }
+                }
+                coordinator.handle_renderer_event(ev);
             }
         }
     });
@@ -224,4 +301,25 @@ fn main() -> ExitCode {
 
     println!("已卸载壁纸并恢复系统默认桌面。");
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_detects_video_and_image_extensions() {
+        assert_eq!(
+            detect_wallpaper_kind(Path::new("cyberpunk.MP4"), ForcedMediaType::Auto, 0),
+            WallpaperKind::Video { volume_percent: 0 }
+        );
+        assert_eq!(
+            detect_wallpaper_kind(Path::new("ocean.webm"), ForcedMediaType::Auto, 35),
+            WallpaperKind::Video { volume_percent: 35 }
+        );
+        assert_eq!(
+            detect_wallpaper_kind(Path::new("forest.jpg"), ForcedMediaType::Auto, 50),
+            WallpaperKind::StaticImage
+        );
+    }
 }

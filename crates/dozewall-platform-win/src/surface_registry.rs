@@ -11,7 +11,9 @@ use windows::Win32::Foundation::HWND;
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ, InvalidateRect, UpdateWindow};
 #[cfg(target_os = "windows")]
-use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, IsWindow, SetWindowLongPtrW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWLP_USERDATA, IsWindow, SW_HIDE, SW_SHOWNA, SetWindowLongPtrW, ShowWindow,
+};
 
 /// RAII 托管的 GDI 位图句柄，确保离开作用域时必定调用 `DeleteObject` 释放内存。
 #[cfg(target_os = "windows")]
@@ -29,12 +31,26 @@ impl Drop for OwnedBitmap {
     }
 }
 
-/// 单块显示器的底层承载窗口与当前位图记录。
+/// 单块显示器在目标桌面容器（`Progman` 或顶层 `WorkerW`）中的精确挂载定位锚点。
+///
+/// 供静态图 GDI 子窗口与动态视频 DirectComposition 无重定向子窗口共享同一坐标与层级基准。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMountPlacement {
+    pub parent_hwnd_raw: isize,
+    pub insert_after_hwnd_raw: isize,
+    pub client_x: i32,
+    pub client_y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 单块显示器的底层承载窗口、挂载锚点与当前静态位图记录。
 #[derive(Debug)]
 pub struct DisplaySurfaceRecord {
     pub hwnd_raw: isize,
-    pub width: u32,
-    pub height: u32,
+    pub placement: HostMountPlacement,
+    /// 当前若有已上屏的 DirectComposition 视频子窗口，记录其句柄以便屏幕平移时同步更新坐标。
+    pub active_video_hwnd_raw: Option<isize>,
     #[cfg(target_os = "windows")]
     pub bitmap: Option<OwnedBitmap>,
 }
@@ -55,8 +71,8 @@ impl SharedSurfaceRegistry {
         self.inner.borrow().is_empty()
     }
 
-    /// 注册或更新某块显示器的桌面承载窗口句柄及物理尺寸。
-    pub fn register_window(&self, display_id: DisplayId, hwnd_raw: isize, width: u32, height: u32) {
+    /// 注册或更新某块显示器的桌面承载窗口句柄及挂载定位锚点。
+    pub fn register_window(&self, display_id: DisplayId, hwnd_raw: isize, placement: HostMountPlacement) {
         let mut map = self.inner.borrow_mut();
         if let Some(existing) = map.get_mut(&display_id) {
             #[cfg(target_os = "windows")]
@@ -67,15 +83,14 @@ impl SharedSurfaceRegistry {
                 }
             }
             existing.hwnd_raw = hwnd_raw;
-            existing.width = width;
-            existing.height = height;
+            existing.placement = placement;
         } else {
             map.insert(
                 display_id,
                 DisplaySurfaceRecord {
                     hwnd_raw,
-                    width,
-                    height,
+                    placement,
+                    active_video_hwnd_raw: None,
                     #[cfg(target_os = "windows")]
                     bitmap: None,
                 },
@@ -83,19 +98,39 @@ impl SharedSurfaceRegistry {
         }
     }
 
+    /// 查询指定显示器当前的桌面挂载锚点信息。
+    pub fn mount_placement(&self, display_id: &DisplayId) -> Option<HostMountPlacement> {
+        self.inner.borrow().get(display_id).map(|rec| rec.placement)
+    }
+
     /// 查询指定显示器的承载窗口尺寸与句柄。
     pub fn window_dimensions(&self, display_id: &DisplayId) -> Option<(isize, u32, u32)> {
         let map = self.inner.borrow();
         map.get(display_id)
-            .map(|rec| (rec.hwnd_raw, rec.width, rec.height))
+            .map(|rec| (rec.hwnd_raw, rec.placement.width, rec.placement.height))
     }
 
-    /// 查询指定显示器当前记录的窗口句柄。
+    /// 查询指定显示器当前记录的 GDI 承载窗口句柄与可选的活动视频子窗口句柄。
+    pub fn window_handles_raw(&self, display_id: &DisplayId) -> Option<(isize, Option<isize>)> {
+        self.inner
+            .borrow()
+            .get(display_id)
+            .map(|rec| (rec.hwnd_raw, rec.active_video_hwnd_raw))
+    }
+
+    /// 查询指定显示器当前记录的 GDI 承载窗口句柄。
     pub fn window_handle_raw(&self, display_id: &DisplayId) -> Option<isize> {
         self.inner.borrow().get(display_id).map(|rec| rec.hwnd_raw)
     }
 
-    /// 为指定显示器的承载窗口绑定新位图并立即触发重绘，旧位图自动安全释放。
+    /// 记录或清除当前已上台显示的 DirectComposition 视频子窗口句柄。
+    pub fn set_active_video_hwnd(&self, display_id: &DisplayId, video_hwnd_raw: Option<isize>) {
+        if let Some(rec) = self.inner.borrow_mut().get_mut(display_id) {
+            rec.active_video_hwnd_raw = video_hwnd_raw;
+        }
+    }
+
+    /// 为指定显示器的 GDI 承载窗口绑定新静态位图、确保其可见并立即触发重绘，旧位图自动安全释放。
     #[cfg(target_os = "windows")]
     pub fn set_bitmap(&self, display_id: &DisplayId, new_bitmap: OwnedBitmap) -> bool {
         let mut map = self.inner.borrow_mut();
@@ -103,14 +138,31 @@ impl SharedSurfaceRegistry {
             return false;
         };
 
+        rec.active_video_hwnd_raw = None;
         let raw_bmp = new_bitmap.0.0 as isize;
         attach_userdata_to_hwnd(rec.hwnd_raw, raw_bmp);
         rec.bitmap = Some(new_bitmap);
-        trigger_window_repaint(rec.hwnd_raw);
+        show_and_repaint_window(rec.hwnd_raw);
         true
     }
 
-    /// 卸载并释放指定显示器的位图缓存（注意：不主动把仍可见的空窗口刷黑，窗口销毁由 `DesktopLayerHost::detach_display` 紧接完成）。
+    /// 当视频窗口成功上屏后，隐藏底层静态图 GDI 窗口并释放静态位图内存（节省 14~32 MiB 像素缓冲）。
+    #[cfg(target_os = "windows")]
+    pub fn hide_gdi_and_release_bitmap(&self, display_id: &DisplayId) {
+        let mut map = self.inner.borrow_mut();
+        if let Some(rec) = map.get_mut(display_id) {
+            detach_userdata_from_hwnd(rec.hwnd_raw);
+            rec.bitmap = None;
+            let hwnd = HWND(rec.hwnd_raw as *mut c_void);
+            unsafe {
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
+        }
+    }
+
+    /// 卸载并释放指定显示器的静态位图缓存。
     #[cfg(target_os = "windows")]
     pub fn clear_bitmap(&self, display_id: &DisplayId) {
         let mut map = self.inner.borrow_mut();
@@ -168,10 +220,11 @@ fn detach_userdata_from_hwnd(hwnd_raw: isize) {
 }
 
 #[cfg(target_os = "windows")]
-fn trigger_window_repaint(hwnd_raw: isize) {
+fn show_and_repaint_window(hwnd_raw: isize) {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
         if IsWindow(Some(hwnd)).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNA);
             let _ = InvalidateRect(Some(hwnd), None, false);
             let _ = UpdateWindow(hwnd);
         }

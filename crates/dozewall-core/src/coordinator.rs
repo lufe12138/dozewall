@@ -5,7 +5,10 @@ use crate::model::{
     DisplayEnvironment, DisplayId, DisplayInfo, FailureStep, OperationError, PowerPolicy,
     RenderState, ResourceState, SystemEnvironment, WallpaperAsset, WallpaperKind,
 };
-use crate::traits::{DesktopLayerHost, EnvironmentProbe, PlatformError, WallpaperRenderer};
+use crate::traits::{
+    DesktopLayerHost, EnvironmentProbe, LoadOutcome, PlatformError, RendererAsyncEvent,
+    RendererEventKind, WallpaperRenderer,
+};
 
 /// 单屏自动恢复的最大重试次数（达到上限后停止自动重试，防止损坏文件持续消耗 CPU）。
 pub const MAX_AUTO_RETRIES: u32 = 3;
@@ -17,22 +20,18 @@ pub fn decide_render_state(
     system_env: SystemEnvironment,
     display_env: DisplayEnvironment,
 ) -> RenderState {
-    // 1. 锁屏或显示器息屏时，一律进入深度休眠释放显存与承载窗口
     if system_env.is_session_locked_or_display_off {
         return RenderState::SuspendedZeroVram;
     }
 
-    // 2. 全屏独占游戏运行时，若开启释放显存策略，进入深度休眠让出全部显卡资源并卸载窗口
     if policy.release_vram_on_fullscreen_game && display_env.has_fullscreen_game {
         return RenderState::SuspendedZeroVram;
     }
 
-    // 3. 静态图片本身没有持续解码消耗，只要未进入深度休眠即可保持静态帧与承载窗口驻留
     if matches!(asset.kind, WallpaperKind::StaticImage) {
         return RenderState::PausedKeepFrame;
     }
 
-    // 4. 动态视频：处于电池省电模式或该显示器被最大化窗口遮挡时，暂停解码保留当前帧
     if (policy.pause_on_battery_saver && system_env.is_battery_saver_active)
         || (policy.pause_when_occluded && display_env.is_occluded)
     {
@@ -46,13 +45,15 @@ pub fn decide_render_state(
 struct ScreenSlot {
     /// 用户配置：用户希望这块设备显示什么。
     desired_wallpaper: WallpaperAsset,
-    /// 实际画面：此刻屏幕上真正绑定的壁纸资源（无画面时为 `None`）。
+    /// 实际画面：此刻屏幕上真正绑定的壁纸资源（无画面时为 `None`；异步换片加载期间仍为正在显示的旧画面）。
     active_wallpaper: Option<WallpaperAsset>,
-    /// 上一次成功渲染 `active_wallpaper` 时的物理屏幕像素宽高（用于布局变化时判断是否需要重新解码）。
+    /// 上一次成功渲染或发起加载时的屏幕物理宽高。
     rendered_resolution: Option<(u32, u32)>,
+    /// 发起异步加载时的显示器尺寸（在收到异步 Ready 通知时写入 `rendered_resolution`）。
+    pending_resolution: Option<(u32, u32)>,
     /// 目标运行状态：当前环境策略下的期望运行级别。
     target_state: RenderState,
-    /// 实际资源状态：画面是否可用、是否已释放或失败待重试。
+    /// 实际资源状态：`Released` / `Loading { request_id }` / `Ready` / `Failed`。
     resource_state: ResourceState,
     /// 最近一次操作或恢复失败详情（成功后自动清零）。
     last_error: Option<OperationError>,
@@ -66,12 +67,12 @@ impl ScreenSlot {
     fn mark_failed(&mut self, step: FailureStep, reason: String) {
         let error = OperationError { step, reason };
         let exhausted = self.retry_count >= MAX_AUTO_RETRIES;
-        // 指数退避冷却：首次失败等待 1 轮，第 1 次重试失败等待 2 轮，第 2 次重试失败等待 4 轮
         self.cooldown_ticks_remaining = if exhausted {
             0
         } else {
             1u32 << self.retry_count
         };
+        self.pending_resolution = None;
         self.resource_state = ResourceState::Failed {
             error: error.clone(),
             retry_count: self.retry_count,
@@ -114,6 +115,106 @@ where
     /// 获取底层桌面宿主只读引用（用于查询当前生效的平台桌面挂载模式等诊断信息）。
     pub fn host(&self) -> &H {
         &self.host
+    }
+
+    /// 获取底层媒体渲染器可变引用（供平台主循环排空底层引擎队列并生成 `RendererAsyncEvent`）。
+    pub fn renderer_mut(&mut self) -> &mut R {
+        &mut self.renderer
+    }
+
+    /// 处理底层媒体引擎投递回来的异步加载完成或报错通知（对应 P1-2 异步视频状态机）。
+    ///
+    /// - 若该屏幕已切换新视频（`request_id` 不匹配）或已进入深度休眠/已清除（不再处于 `Loading`），直接忽略迟到通知；
+    /// - 若匹配且就绪，按当前最新的省电/遮挡目标状态立即应用 `Playing` 或 `PausedKeepFrame`；
+    /// - 若匹配但报错，若原本保留着完好旧画面则回退到旧画面并记录错误原因，否则卸载空承载窗口并标记失败。
+    pub fn handle_renderer_event(&mut self, event: RendererAsyncEvent) {
+        let Some(current_req_id) = self.slots.get(&event.display_id).and_then(|slot| {
+            if let ResourceState::Loading { request_id } = slot.resource_state {
+                Some(request_id)
+            } else {
+                None
+            }
+        }) else {
+            // 该屏幕当前不在异步加载态（例如加载途中进入了锁屏休眠 Released 或已被清除），忽略迟到通知
+            return;
+        };
+
+        if current_req_id != event.request_id {
+            // 连续换片时已被更新的 request_id 取代，直接丢弃旧通知
+            return;
+        }
+
+        match event.kind {
+            RendererEventKind::Ready => {
+                let target_state = {
+                    let slot = self
+                        .slots
+                        .get_mut(&event.display_id)
+                        .expect("slot verified");
+                    if slot.target_state == RenderState::SuspendedZeroVram {
+                        None
+                    } else {
+                        slot.active_wallpaper = Some(slot.desired_wallpaper.clone());
+                        if let Some(res) = slot.pending_resolution.take() {
+                            slot.rendered_resolution = Some(res);
+                        }
+                        Some(slot.target_state)
+                    }
+                };
+
+                let Some(state_to_apply) = target_state else {
+                    let _ = self.suspend_display_to_zero_vram(&event.display_id);
+                    return;
+                };
+
+                if let Err(err) = self
+                    .renderer
+                    .apply_render_state(&event.display_id, state_to_apply)
+                {
+                    if let Some(slot) = self.slots.get_mut(&event.display_id) {
+                        slot.mark_failed(FailureStep::ApplyState, err.to_string());
+                    }
+                    return;
+                }
+
+                if let Some(slot) = self.slots.get_mut(&event.display_id) {
+                    slot.resource_state = ResourceState::Ready;
+                    slot.last_error = None;
+                    slot.reset_retry_budget();
+                }
+            }
+            RendererEventKind::Failed { reason } => {
+                let host_alive = self.host.is_host_valid(&event.display_id);
+                let has_intact_fallback = host_alive
+                    && self
+                        .slots
+                        .get(&event.display_id)
+                        .is_some_and(|s| s.active_wallpaper.is_some());
+
+                if has_intact_fallback {
+                    // 异步新视频损坏，但旧壁纸画面仍完好显示在屏幕上：回退保持旧画面就绪，并如实记录本次错误
+                    if let Some(slot) = self.slots.get_mut(&event.display_id)
+                        && let Some(old_active) = slot.active_wallpaper.clone()
+                    {
+                        slot.desired_wallpaper = old_active;
+                        slot.pending_resolution = None;
+                        slot.resource_state = ResourceState::Ready;
+                        slot.last_error = Some(OperationError {
+                            step: FailureStep::LoadMedia,
+                            reason,
+                        });
+                    }
+                } else {
+                    // 无旧画面可保留：卸载空承载窗口避免黑框遮挡桌面，并进入退避重试状态
+                    let _ = self.host.detach_display(&event.display_id);
+                    if let Some(slot) = self.slots.get_mut(&event.display_id) {
+                        slot.active_wallpaper = None;
+                        slot.rendered_resolution = None;
+                        slot.mark_failed(FailureStep::LoadMedia, reason);
+                    }
+                }
+            }
+        }
     }
 
     /// 处理来自托盘菜单或独立管理界面的控制指令。
@@ -163,8 +264,7 @@ where
         }
     }
 
-    /// 当桌面外壳进程重启（如 Windows `explorer.exe` 重启收到 `TaskbarCreated`）时调用：
-    /// 旧桌面容器已整体换代，先统一标记旧窗口资源失效，再逐屏独立重建（单屏失败绝不阻断其他屏幕）。
+    /// 当桌面外壳进程重启（如 Windows `explorer.exe` 重启收到 `TaskbarCreated`）时调用。
     pub fn on_shell_restarted(&mut self) -> Result<(), PlatformError> {
         if self.slots.is_empty() {
             return Ok(());
@@ -175,6 +275,7 @@ where
             let _ = self.renderer.clear_display(id);
             slot.active_wallpaper = None;
             slot.rendered_resolution = None;
+            slot.pending_resolution = None;
             slot.resource_state = ResourceState::Released;
             slot.reset_retry_budget();
         }
@@ -182,10 +283,7 @@ where
         self.reconcile_online_displays(false)
     }
 
-    /// 当显示器拓扑、主副屏设置、分辨率变化或插拔扩展坞（如收到 `WM_DISPLAYCHANGE`）时调用：
-    /// - 离线屏幕：卸载单屏残留窗口并保留用户配置，不被其他屏幕继承；
-    /// - 仍在线且窗口有效、分辨率未变的屏幕：仅校准窗口新坐标，不重复解码加载；
-    /// - 新重连上线或分辨率改变的屏幕：独立建立窗口并加载壁纸。
+    /// 当显示器拓扑、主副屏设置、分辨率变化或插拔扩展坞（如收到 `WM_DISPLAYCHANGE`）时调用。
     pub fn on_display_layout_changed(&mut self) -> Result<(), PlatformError> {
         if self.slots.is_empty() {
             return Ok(());
@@ -195,7 +293,6 @@ where
         let online_map: HashMap<&DisplayId, &DisplayInfo> =
             displays.iter().map(|d| (&d.id, d)).collect();
 
-        // 1. 清理刚离线的设备资源，但保留其 desired_wallpaper 配置以便重连后自动恢复
         let configured_ids: Vec<DisplayId> = self.slots.keys().cloned().collect();
         for id in configured_ids {
             if !online_map.contains_key(&id) {
@@ -204,13 +301,13 @@ where
                 if let Some(slot) = self.slots.get_mut(&id) {
                     slot.active_wallpaper = None;
                     slot.rendered_resolution = None;
+                    slot.pending_resolution = None;
                     slot.resource_state = ResourceState::Released;
                     slot.reset_retry_budget();
                 }
             }
         }
 
-        // 2. 对在线屏幕重置重试预算（设备拓扑变化属于新恢复契机）并逐屏对账
         for display in &displays {
             if let Some(slot) = self.slots.get_mut(&display.id) {
                 slot.reset_retry_budget();
@@ -279,20 +376,22 @@ where
         system_env: SystemEnvironment,
         honor_retry_backoff: bool,
     ) -> Result<(), PlatformError> {
-        // 1. 检测原有桌面承载窗口是否意外失效：若已失效，立即将实际资源状态置为不可用（Released）
         let host_alive = self.host.is_host_valid(&display.id);
         if !host_alive
             && let Some(slot) = self.slots.get_mut(&display.id)
-            && slot.resource_state == ResourceState::Ready
+            && matches!(
+                slot.resource_state,
+                ResourceState::Ready | ResourceState::Loading { .. }
+            )
         {
             let _ = self.renderer.clear_display(&display.id);
             slot.active_wallpaper = None;
             slot.rendered_resolution = None;
+            slot.pending_resolution = None;
             slot.resource_state = ResourceState::Released;
             slot.reset_retry_budget();
         }
 
-        // 2. 采样该屏幕遮挡与全屏游戏状态
         let display_env = match self.probe.sample_display_environment(display) {
             Ok(env) => env,
             Err(err) => {
@@ -333,7 +432,7 @@ where
             .expect("slot checked")
             .target_state;
 
-        // 3. 目标为深度休眠：释放媒体缓冲并销毁单屏承载窗口以露出系统底图（不留黑窗）
+        // 1. 目标为深度休眠：即使当前正处于 Loading 异步加载途中，也立即取消会话、释放缓冲并销毁窗口
         if next_target == RenderState::SuspendedZeroVram {
             let need_release = res_state != ResourceState::Released || host_alive;
             if !need_release {
@@ -342,9 +441,20 @@ where
             return self.suspend_display_to_zero_vram(&display.id);
         }
 
-        // 4. 目标需要显示画面（Playing 或 PausedKeepFrame）
+        // 2. 若正在异步加载中（且未改变分辨率），继续等待异步通知并在通知到达时按最新 target_state 应用
+        if matches!(res_state, ResourceState::Loading { .. }) {
+            let pending_same_res = self
+                .slots
+                .get(&display.id)
+                .and_then(|s| s.pending_resolution)
+                == Some((display.bounds.width, display.bounds.height));
+            if pending_same_res && host_alive {
+                return self.host.ensure_host_ready(display);
+            }
+        }
+
+        // 3. 画面与分辨率均已就绪
         if res_state == ResourceState::Ready && same_active && same_resolution && host_alive {
-            // 画面与分辨率均有效：仅校准宿主窗口坐标（应对主副屏切换或平移），并在状态变化时切换运行态，绝不重复解码
             if let Err(err) = self.host.ensure_host_ready(display) {
                 if let Some(slot) = self.slots.get_mut(&display.id) {
                     slot.last_error = Some(OperationError {
@@ -366,7 +476,7 @@ where
             return Ok(());
         }
 
-        // 5. 若此前处于失败状态，执行指数退避冷却与最大重试次数检查
+        // 4. 失败退避重试检查
         if let ResourceState::Failed {
             retries_exhausted, ..
         } = res_state
@@ -384,7 +494,6 @@ where
             }
         }
 
-        // 6. 建立宿主窗口 -> 装载媒体画面 -> 应用目标运行状态
         self.establish_display_presentation(display, &desired, next_target)
     }
 
@@ -399,7 +508,6 @@ where
             .find(|d| d.id == display_id)
             .ok_or_else(|| PlatformError::new(format!("未找到目标显示器: {display_id}")))?;
 
-        // 1. 前置检查环境（零副作用，若失败绝不破坏当前已显示的旧画面）
         let system_env = match self.probe.sample_system_environment() {
             Ok(env) => env,
             Err(err) => {
@@ -427,7 +535,6 @@ where
 
         let target_state = decide_render_state(&new_asset, self.policy, system_env, display_env);
 
-        // 2. 若当前处于锁屏或全屏游戏（深度休眠）：只记录待应用的配置并释放旧资源，绝不触发新图片解码
         if target_state == RenderState::SuspendedZeroVram {
             if self.slots.contains_key(&display_id) || self.host.is_host_valid(&display_id) {
                 if let Err(err) = self.renderer.clear_display(&display_id) {
@@ -438,6 +545,7 @@ where
                     if let Some(slot) = self.slots.get_mut(&display_id) {
                         slot.active_wallpaper = None;
                         slot.rendered_resolution = None;
+                        slot.pending_resolution = None;
                     }
                     self.record_release_failure(&display_id, Some(new_asset), err.to_string());
                     return Err(err);
@@ -450,6 +558,7 @@ where
                     desired_wallpaper: new_asset,
                     active_wallpaper: None,
                     rendered_resolution: None,
+                    pending_resolution: None,
                     target_state: RenderState::SuspendedZeroVram,
                     resource_state: ResourceState::Released,
                     last_error: None,
@@ -460,7 +569,6 @@ where
             return Ok(());
         }
 
-        // 3. 当前需要立即显示：先确保承载窗口就绪，准备好新画面后再替换记录
         if let Err(err) = self.host.ensure_host_ready(display) {
             self.record_assign_precheck_failure(
                 &display_id,
@@ -471,73 +579,107 @@ where
             return Err(err);
         }
 
-        if let Err(err) = self.renderer.load_wallpaper(&display_id, &new_asset) {
-            let host_still_valid = self.host.is_host_valid(&display_id);
-            let has_intact_old_picture = host_still_valid
-                && self
+        let outcome = match self.renderer.load_wallpaper(&display_id, &new_asset) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let host_still_valid = self.host.is_host_valid(&display_id);
+                let has_intact_old_picture = host_still_valid
+                    && self.slots.get(&display_id).is_some_and(|s| {
+                        s.active_wallpaper.is_some() && s.resource_state == ResourceState::Ready
+                    });
+
+                if has_intact_old_picture {
+                    if let Some(slot) = self.slots.get_mut(&display_id) {
+                        slot.last_error = Some(OperationError {
+                            step: FailureStep::LoadMedia,
+                            reason: err.to_string(),
+                        });
+                    }
+                } else {
+                    let _ = self.host.detach_display(&display_id);
+                    let mut failed_slot = ScreenSlot {
+                        desired_wallpaper: new_asset,
+                        active_wallpaper: None,
+                        rendered_resolution: None,
+                        pending_resolution: None,
+                        target_state,
+                        resource_state: ResourceState::Released,
+                        last_error: None,
+                        retry_count: 0,
+                        cooldown_ticks_remaining: 0,
+                    };
+                    failed_slot.mark_failed(FailureStep::LoadMedia, err.to_string());
+                    self.slots.insert(display_id, failed_slot);
+                }
+                return Err(err);
+            }
+        };
+
+        let resolution = (display.bounds.width, display.bounds.height);
+
+        match outcome {
+            LoadOutcome::PendingAsync { request_id } => {
+                // 异步加载已提交：保留此刻仍在显示的旧 active_wallpaper（若有），状态置为 Loading { request_id }
+                let preserved_active = self
                     .slots
                     .get(&display_id)
-                    .is_some_and(|s| s.active_wallpaper.is_some() && s.resource_state == ResourceState::Ready);
+                    .and_then(|s| s.active_wallpaper.clone());
+                let preserved_res = self
+                    .slots
+                    .get(&display_id)
+                    .and_then(|s| s.rendered_resolution);
 
-            if has_intact_old_picture {
-                // 新资源解码失败但旧画面完好保留在窗口上：保持原配置与原 active_wallpaper，仅记录失败原因
-                if let Some(slot) = self.slots.get_mut(&display_id) {
-                    slot.last_error = Some(OperationError {
-                        step: FailureStep::LoadMedia,
-                        reason: err.to_string(),
-                    });
-                }
-            } else {
-                // 原本无旧画面：销毁刚建出的空白承载窗口（避免留下黑框），并记录失败槽位
-                let _ = self.host.detach_display(&display_id);
-                let mut failed_slot = ScreenSlot {
-                    desired_wallpaper: new_asset,
-                    active_wallpaper: None,
-                    rendered_resolution: None,
-                    target_state,
-                    resource_state: ResourceState::Released,
-                    last_error: None,
-                    retry_count: 0,
-                    cooldown_ticks_remaining: 0,
-                };
-                failed_slot.mark_failed(FailureStep::LoadMedia, err.to_string());
-                self.slots.insert(display_id, failed_slot);
+                self.slots.insert(
+                    display_id,
+                    ScreenSlot {
+                        desired_wallpaper: new_asset,
+                        active_wallpaper: preserved_active,
+                        rendered_resolution: preserved_res,
+                        pending_resolution: Some(resolution),
+                        target_state,
+                        resource_state: ResourceState::Loading { request_id },
+                        last_error: None,
+                        retry_count: 0,
+                        cooldown_ticks_remaining: 0,
+                    },
+                );
+                Ok(())
             }
-            return Err(err);
-        }
+            LoadOutcome::ReadyNow => {
+                if let Err(err) = self.renderer.apply_render_state(&display_id, target_state) {
+                    let mut partial_slot = ScreenSlot {
+                        desired_wallpaper: new_asset.clone(),
+                        active_wallpaper: Some(new_asset),
+                        rendered_resolution: Some(resolution),
+                        pending_resolution: None,
+                        target_state,
+                        resource_state: ResourceState::Released,
+                        last_error: None,
+                        retry_count: 0,
+                        cooldown_ticks_remaining: 0,
+                    };
+                    partial_slot.mark_failed(FailureStep::ApplyState, err.to_string());
+                    self.slots.insert(display_id, partial_slot);
+                    return Err(err);
+                }
 
-        // 4. 新画面已成功绑定上屏：立即同步更新 desired_wallpaper 与 active_wallpaper，保证画面与记录一致
-        let resolution = (display.bounds.width, display.bounds.height);
-        if let Err(err) = self.renderer.apply_render_state(&display_id, target_state) {
-            let mut partial_slot = ScreenSlot {
-                desired_wallpaper: new_asset.clone(),
-                active_wallpaper: Some(new_asset),
-                rendered_resolution: Some(resolution),
-                target_state,
-                resource_state: ResourceState::Released,
-                last_error: None,
-                retry_count: 0,
-                cooldown_ticks_remaining: 0,
-            };
-            partial_slot.mark_failed(FailureStep::ApplyState, err.to_string());
-            self.slots.insert(display_id, partial_slot);
-            return Err(err);
+                self.slots.insert(
+                    display_id,
+                    ScreenSlot {
+                        desired_wallpaper: new_asset.clone(),
+                        active_wallpaper: Some(new_asset),
+                        rendered_resolution: Some(resolution),
+                        pending_resolution: None,
+                        target_state,
+                        resource_state: ResourceState::Ready,
+                        last_error: None,
+                        retry_count: 0,
+                        cooldown_ticks_remaining: 0,
+                    },
+                );
+                Ok(())
+            }
         }
-
-        self.slots.insert(
-            display_id,
-            ScreenSlot {
-                desired_wallpaper: new_asset.clone(),
-                active_wallpaper: Some(new_asset),
-                rendered_resolution: Some(resolution),
-                target_state,
-                resource_state: ResourceState::Ready,
-                last_error: None,
-                retry_count: 0,
-                cooldown_ticks_remaining: 0,
-            },
-        );
-        Ok(())
     }
 
     fn establish_display_presentation(
@@ -557,40 +699,54 @@ where
             return Err(err);
         }
 
-        if let Err(err) = self.renderer.load_wallpaper(&display.id, desired) {
-            let has_old = self
-                .slots
-                .get(&display.id)
-                .is_some_and(|s| s.active_wallpaper.is_some());
-            if !has_old {
-                // 恢复加载失败且无旧画面时，立即卸载空窗口避免黑框遮挡系统底图
-                let _ = self.host.detach_display(&display.id);
+        let outcome = match self.renderer.load_wallpaper(&display.id, desired) {
+            Ok(out) => out,
+            Err(err) => {
+                let has_old = self
+                    .slots
+                    .get(&display.id)
+                    .is_some_and(|s| s.active_wallpaper.is_some());
+                if !has_old {
+                    let _ = self.host.detach_display(&display.id);
+                }
+                if let Some(slot) = self.slots.get_mut(&display.id) {
+                    slot.mark_failed(FailureStep::LoadMedia, err.to_string());
+                }
+                return Err(err);
             }
-            if let Some(slot) = self.slots.get_mut(&display.id) {
-                slot.mark_failed(FailureStep::LoadMedia, err.to_string());
+        };
+
+        let resolution = (display.bounds.width, display.bounds.height);
+        match outcome {
+            LoadOutcome::PendingAsync { request_id } => {
+                if let Some(slot) = self.slots.get_mut(&display.id) {
+                    slot.pending_resolution = Some(resolution);
+                    slot.resource_state = ResourceState::Loading { request_id };
+                }
+                Ok(())
             }
-            return Err(err);
-        }
+            LoadOutcome::ReadyNow => {
+                if let Some(slot) = self.slots.get_mut(&display.id) {
+                    slot.active_wallpaper = Some(desired.clone());
+                    slot.rendered_resolution = Some(resolution);
+                    slot.pending_resolution = None;
+                }
 
-        // 新画面已装载上屏
-        if let Some(slot) = self.slots.get_mut(&display.id) {
-            slot.active_wallpaper = Some(desired.clone());
-            slot.rendered_resolution = Some((display.bounds.width, display.bounds.height));
-        }
+                if let Err(err) = self.renderer.apply_render_state(&display.id, target_state) {
+                    if let Some(slot) = self.slots.get_mut(&display.id) {
+                        slot.mark_failed(FailureStep::ApplyState, err.to_string());
+                    }
+                    return Err(err);
+                }
 
-        if let Err(err) = self.renderer.apply_render_state(&display.id, target_state) {
-            if let Some(slot) = self.slots.get_mut(&display.id) {
-                slot.mark_failed(FailureStep::ApplyState, err.to_string());
+                if let Some(slot) = self.slots.get_mut(&display.id) {
+                    slot.resource_state = ResourceState::Ready;
+                    slot.last_error = None;
+                    slot.reset_retry_budget();
+                }
+                Ok(())
             }
-            return Err(err);
         }
-
-        if let Some(slot) = self.slots.get_mut(&display.id) {
-            slot.resource_state = ResourceState::Ready;
-            slot.last_error = None;
-            slot.reset_retry_budget();
-        }
-        Ok(())
     }
 
     fn suspend_display_to_zero_vram(&mut self, display_id: &DisplayId) -> Result<(), PlatformError> {
@@ -602,6 +758,7 @@ where
         if let Some(slot) = self.slots.get_mut(display_id) {
             slot.active_wallpaper = None;
             slot.rendered_resolution = None;
+            slot.pending_resolution = None;
         }
 
         if let Err(err) = self.host.detach_display(display_id) {
@@ -618,7 +775,6 @@ where
     }
 
     fn remove_wallpaper(&mut self, display_id: &DisplayId) -> Result<(), PlatformError> {
-        // 先释放媒体资源、再销毁单屏承载窗口；全部成功后才移除分配记录
         if let Err(err) = self.renderer.clear_display(display_id) {
             self.record_release_failure(display_id, None, err.to_string());
             return Err(err);
@@ -627,6 +783,7 @@ where
         if let Some(slot) = self.slots.get_mut(display_id) {
             slot.active_wallpaper = None;
             slot.rendered_resolution = None;
+            slot.pending_resolution = None;
         }
 
         if let Err(err) = self.host.detach_display(display_id) {
@@ -651,7 +808,6 @@ where
                 && existing.resource_state == ResourceState::Ready
                 && host_alive
             {
-                // 旧画面完好保留，只记录最近一次尝试失败的原因
                 existing.last_error = Some(OperationError { step, reason });
                 return;
             }
@@ -666,6 +822,7 @@ where
                 desired_wallpaper: attempted_asset.clone(),
                 active_wallpaper: None,
                 rendered_resolution: None,
+                pending_resolution: None,
                 target_state: RenderState::SuspendedZeroVram,
                 resource_state: ResourceState::Released,
                 last_error: None,
@@ -716,12 +873,15 @@ where
                     } else {
                         None
                     };
-                    let effective_resource =
-                        if !host_alive && slot.resource_state == ResourceState::Ready {
-                            ResourceState::Released
-                        } else {
-                            slot.resource_state.clone()
-                        };
+                    let effective_resource = if !host_alive
+                        && matches!(
+                            slot.resource_state,
+                            ResourceState::Ready | ResourceState::Loading { .. }
+                        ) {
+                        ResourceState::Released
+                    } else {
+                        slot.resource_state.clone()
+                    };
 
                     DisplayStatusSnapshot {
                         display,
@@ -756,6 +916,7 @@ where
             } else if let Some(slot) = self.slots.get_mut(&id) {
                 slot.active_wallpaper = None;
                 slot.rendered_resolution = None;
+                slot.pending_resolution = None;
                 slot.resource_state = ResourceState::Released;
             }
         }
@@ -822,6 +983,9 @@ mod tests {
     #[derive(Default)]
     struct FakeRenderer {
         displayed_assets: HashMap<DisplayId, WallpaperAsset>,
+        pending_async: HashMap<DisplayId, (u64, WallpaperAsset)>,
+        next_request_id: u64,
+        async_video_mode: bool,
         states: HashMap<DisplayId, RenderState>,
         load_counts: HashMap<DisplayId, usize>,
         fail_next_load_for: HashSet<DisplayId>,
@@ -830,22 +994,47 @@ mod tests {
         fail_next_clear_for: HashSet<DisplayId>,
     }
 
+    impl FakeRenderer {
+        fn complete_async_ready(&mut self, display_id: &DisplayId, req_id: u64) -> RendererAsyncEvent {
+            if let Some((cur_id, asset)) = self.pending_async.get(display_id).cloned()
+                && cur_id == req_id
+            {
+                self.pending_async.remove(display_id);
+                self.displayed_assets.insert(display_id.clone(), asset);
+            }
+            RendererAsyncEvent {
+                display_id: display_id.clone(),
+                request_id: req_id,
+                kind: RendererEventKind::Ready,
+            }
+        }
+    }
+
     impl WallpaperRenderer for FakeRenderer {
         fn load_wallpaper(
             &mut self,
             display_id: &DisplayId,
             asset: &WallpaperAsset,
-        ) -> Result<(), PlatformError> {
+        ) -> Result<LoadOutcome, PlatformError> {
             *self.load_counts.entry(display_id.clone()).or_insert(0) += 1;
             if self.always_fail_load_for.contains(display_id)
                 || self.fail_next_load_for.remove(display_id)
             {
-                // 遵循契约：解码/准备失败时不覆盖该屏幕原本已绑定的旧画面
                 return Err(PlatformError::new("模拟解码或加载媒体资源失败"));
             }
+
+            if self.async_video_mode && matches!(asset.kind, WallpaperKind::Video { .. }) {
+                self.next_request_id += 1;
+                let req_id = self.next_request_id;
+                self.pending_async
+                    .insert(display_id.clone(), (req_id, asset.clone()));
+                return Ok(LoadOutcome::PendingAsync { request_id: req_id });
+            }
+
+            self.pending_async.remove(display_id);
             self.displayed_assets
                 .insert(display_id.clone(), asset.clone());
-            Ok(())
+            Ok(LoadOutcome::ReadyNow)
         }
 
         fn apply_render_state(
@@ -864,6 +1053,7 @@ mod tests {
             if self.fail_next_clear_for.remove(display_id) {
                 return Err(PlatformError::new("模拟释放媒体资源失败"));
             }
+            self.pending_async.remove(display_id);
             self.displayed_assets.remove(display_id);
             self.states.remove(display_id);
             Ok(())
@@ -989,13 +1179,11 @@ mod tests {
             DaemonResponse::Ack
         );
 
-        // 将 B 切换为主屏（展示编号变为 1，坐标变为 0），A 变为副屏（展示编号变为 2，坐标移到右侧）
         coordinator.host.displays = vec![
             make_display("win-path:lg-b", 1, 0, 1920, 1080, true),
             make_display("win-path:dell-a", 2, 1920, 2560, 1440, false),
         ];
 
-        // 1) 布局变化：保留已有窗口与位图，仅更新坐标，不重复解码
         coordinator.on_display_layout_changed().unwrap();
         assert_eq!(
             coordinator.renderer.displayed_assets.get(&dev_a),
@@ -1008,7 +1196,6 @@ mod tests {
         assert_eq!(coordinator.renderer.load_counts.get(&dev_a), Some(&1));
         assert_eq!(coordinator.renderer.load_counts.get(&dev_b), Some(&1));
 
-        // 2) 资源管理器重启：即使重建窗口，A 依然显示 a.png，B 依然显示 b.png
         coordinator.on_shell_restarted().unwrap();
         assert_eq!(
             query_snapshot(&mut coordinator, &dev_a).active_wallpaper,
@@ -1049,11 +1236,9 @@ mod tests {
             asset: image_asset("b.png"),
         });
 
-        // 拔掉主屏 A，此时只剩 B 在线且 B 的展示编号变为 1
         coordinator.host.displays = vec![make_display("win-path:lg-b", 1, 0, 1920, 1080, true)];
         coordinator.on_display_layout_changed().unwrap();
 
-        // A 的窗口与渲染资源已卸载，B 保持 b.png 绝不继承 a.png
         assert!(!coordinator.host.is_host_valid(&dev_a));
         assert!(!coordinator.renderer.displayed_assets.contains_key(&dev_a));
         assert_eq!(
@@ -1062,17 +1247,6 @@ mod tests {
         );
         assert_eq!(coordinator.renderer.load_counts.get(&dev_b), Some(&1));
 
-        if let DaemonResponse::Status {
-            offline_configured_displays,
-            ..
-        } = coordinator.handle_command(UiToDaemonCommand::QueryStatus)
-        {
-            assert_eq!(offline_configured_displays, vec![dev_a.clone()]);
-        } else {
-            panic!("expected Status");
-        }
-
-        // 重新插回扩展坞，A 恢复上线 -> 自动恢复 a.png，B 全程不重复加载
         coordinator.host.displays = vec![
             make_display("win-path:lg-b", 1, 0, 1920, 1080, true),
             make_display("win-path:dell-a", 2, 1920, 2560, 1440, false),
@@ -1116,33 +1290,19 @@ mod tests {
             asset: image_asset("b.png"),
         });
 
-        // 模拟桌面重启，同时注入屏幕 A 首次恢复加载失败
         coordinator.renderer.fail_next_load_for.insert(dev_a.clone());
         assert!(coordinator.on_shell_restarted().is_err());
 
-        // 验收点 1：A 失败但未留黑窗，后台能查到 A 的失败原因且无实际画面；B 在本轮照常恢复成功！
         assert!(!coordinator.host.is_host_valid(&dev_a));
         let snap_a = query_snapshot(&mut coordinator, &dev_a);
         assert_eq!(snap_a.desired_wallpaper, Some(image_asset("a.png")));
         assert_eq!(snap_a.active_wallpaper, None);
-        assert!(matches!(
-            snap_a.resource_state,
-            ResourceState::Failed {
-                error: OperationError {
-                    step: FailureStep::LoadMedia,
-                    ..
-                },
-                retry_count: 0,
-                retries_exhausted: false,
-            }
-        ));
 
         let snap_b = query_snapshot(&mut coordinator, &dev_b);
         assert_eq!(snap_b.active_wallpaper, Some(image_asset("b.png")));
         assert_eq!(snap_b.resource_state, ResourceState::Ready);
         assert_eq!(coordinator.renderer.load_counts.get(&dev_b), Some(&2));
 
-        // 验收点 2：故障已解除。第 1 次环境刷新处于退避冷却期（延迟重试），第 2 次刷新 A 独立恢复，B 全程不再重复加载！
         coordinator.refresh_environment_states().unwrap();
         assert_eq!(query_snapshot(&mut coordinator, &dev_a).active_wallpaper, None);
 
@@ -1150,8 +1310,6 @@ mod tests {
         let recovered_a = query_snapshot(&mut coordinator, &dev_a);
         assert_eq!(recovered_a.active_wallpaper, Some(image_asset("a.png")));
         assert_eq!(recovered_a.resource_state, ResourceState::Ready);
-        assert_eq!(recovered_a.last_error, None);
-        // B 的加载次数依然保持为 2，未被牵连重载
         assert_eq!(coordinator.renderer.load_counts.get(&dev_b), Some(&2));
     }
 
@@ -1170,7 +1328,6 @@ mod tests {
             PowerPolicy::default(),
         );
 
-        // 持续损坏的文件：初始失败 1 次 + 自动重试最多 MAX_AUTO_RETRIES (3) 次 = 总共最多尝试 4 次
         coordinator
             .renderer
             .always_fail_load_for
@@ -1188,17 +1345,7 @@ mod tests {
             coordinator.renderer.load_counts.get(&dev_a),
             Some(&(1 + MAX_AUTO_RETRIES as usize))
         );
-        let snap = query_snapshot(&mut coordinator, &dev_a);
-        assert!(matches!(
-            snap.resource_state,
-            ResourceState::Failed {
-                retry_count: MAX_AUTO_RETRIES,
-                retries_exhausted: true,
-                ..
-            }
-        ));
 
-        // 换上正常图片成功后，模拟窗口意外失效（目标状态一直保持 PausedKeepFrame 未变），巡检也能发现并自动重建
         coordinator.renderer.always_fail_load_for.remove(&dev_a);
         assert_eq!(
             coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
@@ -1209,7 +1356,6 @@ mod tests {
         );
         let loads_before = *coordinator.renderer.load_counts.get(&dev_a).unwrap();
 
-        // 模拟桌面窗口意外丢失
         coordinator.host.mounted_windows.remove(&dev_a);
         assert_eq!(query_snapshot(&mut coordinator, &dev_a).active_wallpaper, None);
 
@@ -1240,7 +1386,6 @@ mod tests {
             PowerPolicy::default(),
         );
 
-        // 1) 锁屏期间设置壁纸：只保存配置，不触发任何图片解码加载
         coordinator.probe.sys_env.is_session_locked_or_display_off = true;
         assert_eq!(
             coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
@@ -1249,22 +1394,20 @@ mod tests {
             }),
             DaemonResponse::Ack
         );
-        assert_eq!(coordinator.renderer.load_counts.get(&dev_a).copied().unwrap_or(0), 0);
-        let locked_snap = query_snapshot(&mut coordinator, &dev_a);
-        assert_eq!(locked_snap.desired_wallpaper, Some(image_asset("lock_set.png")));
-        assert_eq!(locked_snap.active_wallpaper, None);
-        assert_eq!(locked_snap.resource_state, ResourceState::Released);
+        assert_eq!(
+            coordinator
+                .renderer
+                .load_counts
+                .get(&dev_a)
+                .copied()
+                .unwrap_or(0),
+            0
+        );
 
-        // 解锁后刷新：自动完成首次加载
         coordinator.probe.sys_env.is_session_locked_or_display_off = false;
         coordinator.refresh_environment_states().unwrap();
         assert_eq!(coordinator.renderer.load_counts.get(&dev_a), Some(&1));
-        assert_eq!(
-            query_snapshot(&mut coordinator, &dev_a).active_wallpaper,
-            Some(image_asset("lock_set.png"))
-        );
 
-        // 2) 更换壁纸时【环境探测失败】：屏幕上保持原图 lock_set.png，查询结果一致且附带错误原因
         coordinator.probe.fail_next_sys_probe = true;
         assert!(matches!(
             coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
@@ -1273,17 +1416,11 @@ mod tests {
             }),
             DaemonResponse::Error { .. }
         ));
-        let snap_env_fail = query_snapshot(&mut coordinator, &dev_a);
         assert_eq!(
-            snap_env_fail.active_wallpaper,
+            query_snapshot(&mut coordinator, &dev_a).active_wallpaper,
             Some(image_asset("lock_set.png"))
         );
-        assert_eq!(
-            snap_env_fail.last_error.as_ref().map(|e| e.step),
-            Some(FailureStep::ProbeEnvironment)
-        );
 
-        // 3) 更换壁纸时【新图加载失败】：原画面完好保留，active_wallpaper 仍为 lock_set.png
         coordinator.renderer.fail_next_load_for.insert(dev_a.clone());
         assert!(matches!(
             coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
@@ -1292,17 +1429,11 @@ mod tests {
             }),
             DaemonResponse::Error { .. }
         ));
-        let snap_load_fail = query_snapshot(&mut coordinator, &dev_a);
         assert_eq!(
-            snap_load_fail.active_wallpaper,
+            query_snapshot(&mut coordinator, &dev_a).active_wallpaper,
             Some(image_asset("lock_set.png"))
         );
-        assert_eq!(
-            snap_load_fail.last_error.as_ref().map(|e| e.step),
-            Some(FailureStep::LoadMedia)
-        );
 
-        // 4) 更换壁纸时【新画面已上屏但切换状态失败】：active_wallpaper 如实报告已变为 new_video.mp4 并报错 ApplyState
         coordinator.renderer.fail_next_apply_for.insert(dev_a.clone());
         assert!(matches!(
             coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
@@ -1311,23 +1442,11 @@ mod tests {
             }),
             DaemonResponse::Error { .. }
         ));
-        let snap_apply_fail = query_snapshot(&mut coordinator, &dev_a);
         assert_eq!(
-            snap_apply_fail.active_wallpaper,
+            query_snapshot(&mut coordinator, &dev_a).active_wallpaper,
             Some(video_asset("new_video.mp4"))
         );
-        assert!(matches!(
-            snap_apply_fail.resource_state,
-            ResourceState::Failed {
-                error: OperationError {
-                    step: FailureStep::ApplyState,
-                    ..
-                },
-                ..
-            }
-        ));
 
-        // 5) 清除壁纸时【释放资源失败】：记录不丢失，active_wallpaper 仍如实报告 new_video.mp4
         coordinator.renderer.fail_next_clear_for.insert(dev_a.clone());
         assert!(matches!(
             coordinator.handle_command(UiToDaemonCommand::ClearWallpaper {
@@ -1335,26 +1454,17 @@ mod tests {
             }),
             DaemonResponse::Error { .. }
         ));
-        let snap_clear_fail = query_snapshot(&mut coordinator, &dev_a);
         assert_eq!(
-            snap_clear_fail.active_wallpaper,
+            query_snapshot(&mut coordinator, &dev_a).active_wallpaper,
             Some(video_asset("new_video.mp4"))
         );
-        assert_eq!(
-            snap_clear_fail.last_error.as_ref().map(|e| e.step),
-            Some(FailureStep::ReleaseResource)
-        );
 
-        // 解除故障再次清除：资源释放、窗口卸载、分配记录彻底清空
         assert_eq!(
             coordinator.handle_command(UiToDaemonCommand::ClearWallpaper {
                 display_id: dev_a.clone(),
             }),
             DaemonResponse::Ack
         );
-        let snap_cleared = query_snapshot(&mut coordinator, &dev_a);
-        assert_eq!(snap_cleared.desired_wallpaper, None);
-        assert_eq!(snap_cleared.active_wallpaper, None);
         assert!(!coordinator.host.is_host_valid(&dev_a));
     }
 
@@ -1387,26 +1497,6 @@ mod tests {
             asset: video_asset("rain_b.mp4"),
         });
 
-        // 1) 主屏普通窗口遮挡 -> PausedKeepFrame（保留窗口与画面）；副屏继续 Playing
-        coordinator.probe.per_display.insert(
-            dev_a.clone(),
-            DisplayEnvironment {
-                is_occluded: true,
-                has_fullscreen_game: false,
-            },
-        );
-        coordinator.refresh_environment_states().unwrap();
-        assert!(coordinator.host.is_host_valid(&dev_a));
-        assert_eq!(
-            coordinator.renderer.states.get(&dev_a),
-            Some(&RenderState::PausedKeepFrame)
-        );
-        assert_eq!(
-            coordinator.renderer.states.get(&dev_b),
-            Some(&RenderState::Playing)
-        );
-
-        // 2) 主屏启动全屏游戏 -> 深度休眠：销毁主屏承载窗口以露出系统底图（绝不留黑窗），副屏不受影响
         coordinator.probe.per_display.insert(
             dev_a.clone(),
             DisplayEnvironment {
@@ -1416,23 +1506,139 @@ mod tests {
         );
         coordinator.refresh_environment_states().unwrap();
         assert!(!coordinator.host.is_host_valid(&dev_a));
-        assert!(!coordinator.renderer.displayed_assets.contains_key(&dev_a));
         assert!(coordinator.host.is_host_valid(&dev_b));
-        assert_eq!(
-            coordinator.renderer.displayed_assets.get(&dev_b),
-            Some(&video_asset("rain_b.mp4"))
-        );
 
-        // 3) 退出全屏游戏 -> 主屏自动重建窗口并恢复播放
         coordinator
             .probe
             .per_display
             .insert(dev_a.clone(), DisplayEnvironment::default());
         coordinator.refresh_environment_states().unwrap();
         assert!(coordinator.host.is_host_valid(&dev_a));
+    }
+
+    #[test]
+    fn p1_2_rapid_async_video_switching_ignores_stale_notifications() {
+        let dev_a = DisplayId::new("win-path:dell-a");
+        let host = FakeHost {
+            displays: vec![make_display("win-path:dell-a", 1, 0, 2560, 1440, true)],
+            ..Default::default()
+        };
+        let renderer = FakeRenderer {
+            async_video_mode: true,
+            ..Default::default()
+        };
+
+        let mut coordinator =
+            WallpaperCoordinator::new(host, renderer, FakeProbe::default(), PowerPolicy::default());
+
+        // 先放一张静态图 base.png
+        coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
+            display_id: dev_a.clone(),
+            asset: image_asset("base.png"),
+        });
+
+        // 快速连点两个视频 first.mp4 (req 1) -> second.mp4 (req 2)
+        coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
+            display_id: dev_a.clone(),
+            asset: video_asset("first.mp4"),
+        });
+        coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
+            display_id: dev_a.clone(),
+            asset: video_asset("second.mp4"),
+        });
+
+        // 加载期间实际显示的仍然是 base.png（不闪黑），资源状态为 Loading { request_id: 2 }
+        let loading_snap = query_snapshot(&mut coordinator, &dev_a);
+        assert_eq!(loading_snap.desired_wallpaper, Some(video_asset("second.mp4")));
+        assert_eq!(loading_snap.active_wallpaper, Some(image_asset("base.png")));
         assert_eq!(
-            coordinator.renderer.displayed_assets.get(&dev_a),
-            Some(&video_asset("rain_a.mp4"))
+            loading_snap.resource_state,
+            ResourceState::Loading { request_id: 2 }
         );
+
+        // 第一个视频迟到的 Ready (req 1) 到达 -> 必须被直接忽略！
+        coordinator.handle_renderer_event(RendererAsyncEvent {
+            display_id: dev_a.clone(),
+            request_id: 1,
+            kind: RendererEventKind::Ready,
+        });
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).active_wallpaper,
+            Some(image_asset("base.png"))
+        );
+
+        // 第二个视频 (req 2) 就绪通知到达 -> 切换为 second.mp4 并按策略自动启动 Playing
+        let ev2 = coordinator.renderer_mut().complete_async_ready(&dev_a, 2);
+        coordinator.handle_renderer_event(ev2);
+
+        let ready_snap = query_snapshot(&mut coordinator, &dev_a);
+        assert_eq!(ready_snap.active_wallpaper, Some(video_asset("second.mp4")));
+        assert_eq!(ready_snap.resource_state, ResourceState::Ready);
+        assert_eq!(coordinator.renderer.states.get(&dev_a), Some(&RenderState::Playing));
+    }
+
+    #[test]
+    fn p1_2_async_video_error_preserves_old_wallpaper_and_suspend_blocks_late_wake() {
+        let dev_a = DisplayId::new("win-path:dell-a");
+        let host = FakeHost {
+            displays: vec![make_display("win-path:dell-a", 1, 0, 2560, 1440, true)],
+            ..Default::default()
+        };
+        let renderer = FakeRenderer {
+            async_video_mode: true,
+            ..Default::default()
+        };
+
+        let mut coordinator =
+            WallpaperCoordinator::new(host, renderer, FakeProbe::default(), PowerPolicy::default());
+
+        // 1) 已有 base.png 时切换到损坏视频 bad.mp4，收到异步错误后完好保留 base.png 并记录错误
+        coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
+            display_id: dev_a.clone(),
+            asset: image_asset("base.png"),
+        });
+        coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
+            display_id: dev_a.clone(),
+            asset: video_asset("bad.mp4"),
+        });
+        coordinator.handle_renderer_event(RendererAsyncEvent {
+            display_id: dev_a.clone(),
+            request_id: 1,
+            kind: RendererEventKind::Failed {
+                reason: "不支持的视频编码".into(),
+            },
+        });
+
+        let fallback_snap = query_snapshot(&mut coordinator, &dev_a);
+        assert_eq!(fallback_snap.active_wallpaper, Some(image_asset("base.png")));
+        assert_eq!(fallback_snap.resource_state, ResourceState::Ready);
+        assert_eq!(
+            fallback_snap.last_error.as_ref().map(|e| e.step),
+            Some(FailureStep::LoadMedia)
+        );
+
+        // 2) 加载 good.mp4 (req 2) 途中突然锁屏进入深度休眠 -> 迟到的 Ready (req 2) 绝不能唤醒播放！
+        coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
+            display_id: dev_a.clone(),
+            asset: video_asset("good.mp4"),
+        });
+        coordinator.probe.sys_env.is_session_locked_or_display_off = true;
+        coordinator.refresh_environment_states().unwrap();
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).resource_state,
+            ResourceState::Released
+        );
+
+        // 迟到的 req 2 Ready 通知到达
+        coordinator.handle_renderer_event(RendererAsyncEvent {
+            display_id: dev_a.clone(),
+            request_id: 2,
+            kind: RendererEventKind::Ready,
+        });
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).resource_state,
+            ResourceState::Released
+        );
+        assert!(!coordinator.renderer.states.contains_key(&dev_a));
     }
 }

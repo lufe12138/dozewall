@@ -1,13 +1,13 @@
 # DozeWall
 
-轻量、低占用的跨平台壁纸软件（现阶段聚焦 Windows，支持 Windows 10/11 及 Windows 11 24H2+ 新分层桌面架构）。
+轻量、低占用的跨平台动态壁纸软件（现阶段聚焦 Windows，支持 Windows 10/11 及 Windows 11 24H2+ 新分层桌面架构，无需打包第三方解码器即可直接调用显卡原生硬件播放视频壁纸）。
 
 - 架构设计蓝图：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 架构评审与验收标准：[docs/ARCHITECTURE_REVIEW.md](docs/ARCHITECTURE_REVIEW.md)
 
 ---
 
-## Windows 免安装真机测试指南（MVP 1.2）
+## Windows 免安装真机测试指南（MVP 2 - 静态高清图片 + MP4 显卡硬解动态壁纸）
 
 无需在测试电脑上安装 Rust 开发环境，直接在 GitHub 仓库右侧 **Releases** 页面下载最新的 `dozewall-windows-x86_64.zip` 并解压即可测试。
 
@@ -23,24 +23,24 @@
 .\dozewalld.exe
 ```
 
-检查输出的屏幕数量、真实物理像素分辨率（高分屏开启 150%/200% 缩放时也应输出不打折的物理分辨率）以及 `win-path:...` 硬件身份。
-
-### 3. 挂载静态壁纸到桌面图标后方
+### 3. 挂载动态视频（MP4）或静态图片壁纸
 
 ```powershell
-# 默认按等比居中裁剪铺满全部显示器（支持 JPG / PNG / BMP / WebP）
-.\dozewalld.exe "C:\你的图片路径\wallpaper.jpg"
+# 播放 MP4 动态视频壁纸（默认静音以省去音频解码与系统音量合成器开销，等比裁剪铺满并无缝循环）
+.\dozewalld.exe "C:\你的视频路径\live_wallpaper.mp4"
 
-# 按完整比例居中显示（边缘留纯黑边）
-.\dozewalld.exe "C:\你的图片路径\wallpaper.png" --fit
+# 播放带声音的动态视频壁纸（音量 0~100）
+.\dozewalld.exe "C:\你的视频路径\live_wallpaper.mp4" --volume 30
+
+# 按完整比例居中播放视频或显示图片（边缘留纯黑边）
+.\dozewalld.exe "C:\你的视频路径\live_wallpaper.mp4" --fit
 
 # 仅挂载到展示编号为 1 的屏幕上
-.\dozewalld.exe "C:\你的图片路径\wallpaper.jpg" --display 1
+.\dozewalld.exe "C:\你的图片或视频路径\wallpaper.mp4" --display 1
 ```
 
 ### 4. 真机重点观察项
 
-1. **桌面图层与鼠标操作**：终端会显示当前自动识别到的挂载模式（`Windows 11 24H2+ 分层子窗口模式` 或 `传统顶层 WorkerW 模式`）。观察壁纸是否位于桌面图标正后方，桌面框选图标、右键菜单是否正常，`Alt + Tab` 是否不会出现壁纸窗口。
-2. **多屏硬件绑定（如有双屏）**：在 Windows 显示设置中切换主副屏或左右拖动改变屏幕排列，观察每块物理屏幕是否稳稳保留各自的壁纸。
-3. **资源管理器重启自愈**：在任务管理器中右键 **“Windows 资源管理器”** 点击 **“重新启动”**，观察桌面恢复后壁纸是否自动重新挂载。
-4. **内存基线与干净卸载**：记录任务管理器中 `dozewalld.exe` 的内存与 CPU 占用；在终端按 **`Ctrl + C`**，观察自定义壁纸是否立即卸载并干净恢复为你原本的系统桌面底图（不留黑色残影）。
+1. **硬件解码与内存/CPU 占用**：播放 1080P 或 2K/4K MP4 视频时，打开任务管理器观察 `dozewalld.exe` 的 **内存占用**、**CPU 占用**（硬件解码下 CPU 预期极低）以及 **GPU 引擎（Video Decode）** 活动。
+2. **无缝循环与比例裁剪**：观察视频播放到结尾处是否平滑循环，高分屏下画面是否清晰锐利（未锁定在低分辨率）。
+3. **资源管理器重启自愈与干净退出**：重启“Windows 资源管理器”后观察视频壁纸是否自动恢复播放；在终端按 **`Ctrl + C`** 后视频是否立即停止、释放显存并干净恢复系统原本的桌面底图。

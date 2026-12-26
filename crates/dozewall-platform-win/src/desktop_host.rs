@@ -1,7 +1,7 @@
 use dozewall_core::model::{DisplayBounds, DisplayId, DisplayInfo};
 use dozewall_core::traits::{DesktopLayerHost, PlatformError};
 
-use crate::surface_registry::SharedSurfaceRegistry;
+use crate::surface_registry::{HostMountPlacement, SharedSurfaceRegistry};
 
 #[cfg(target_os = "windows")]
 use std::collections::HashMap;
@@ -39,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
     SetLayeredWindowAttributes, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_ERASEBKGND,
     WM_PAINT, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_VISIBLE,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
 };
 #[cfg(target_os = "windows")]
 use windows::core::{BOOL, w};
@@ -85,6 +85,14 @@ impl DesktopLayerHost for WinDesktopLayerHost {
         {
             let _ = (
                 DisplayId::new(""),
+                HostMountPlacement {
+                    parent_hwnd_raw: 0,
+                    insert_after_hwnd_raw: 0,
+                    client_x: 0,
+                    client_y: 0,
+                    width: 0,
+                    height: 0,
+                },
                 DisplayBounds {
                     x: 0,
                     y: 0,
@@ -101,17 +109,19 @@ impl DesktopLayerHost for WinDesktopLayerHost {
     fn is_host_valid(&self, display_id: &DisplayId) -> bool {
         #[cfg(target_os = "windows")]
         {
-            let Some(raw) = self.surfaces.window_handle_raw(display_id) else {
+            let Some((gdi_raw, active_video_raw)) = self.surfaces.window_handles_raw(display_id)
+            else {
                 return false;
             };
-            let hwnd = HWND(raw as *mut c_void);
-            unsafe {
-                if !IsWindow(Some(hwnd)).as_bool() {
-                    return false;
-                }
-                let parent = GetParent(hwnd).unwrap_or_default();
-                !parent.is_invalid() && IsWindow(Some(parent)).as_bool()
+            if !is_child_and_parent_alive(gdi_raw) {
+                return false;
             }
+            if let Some(vid_raw) = active_video_raw
+                && !is_child_and_parent_alive(vid_raw)
+            {
+                return false;
+            }
+            true
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -127,13 +137,10 @@ impl DesktopLayerHost for WinDesktopLayerHost {
             let target = discover_desktop_container()?;
             self.detected_mode = Some(target.mode);
 
-            let hwnd = ensure_display_canvas_mounted(&self.surfaces, display, &target)?;
-            self.surfaces.register_window(
-                display.id.clone(),
-                hwnd.0 as isize,
-                display.bounds.width,
-                display.bounds.height,
-            );
+            let (hwnd, placement) =
+                ensure_display_canvas_mounted(&self.surfaces, display, &target)?;
+            self.surfaces
+                .register_window(display.id.clone(), hwnd.0 as isize, placement);
             Ok(())
         }
 
@@ -163,8 +170,6 @@ impl DesktopLayerHost for WinDesktopLayerHost {
                             ))
                         })?;
 
-                        // 若所有屏幕均已无自定义壁纸窗口，直接通知系统刷回默认壁纸；
-                        // 若仍有其他屏幕挂载着壁纸窗口，仅局部擦除重绘父容器被暴露的这块屏幕区域，不影响其他屏幕。
                         if self.surfaces.is_empty() {
                             let _ = SystemParametersInfoW(
                                 SPI_SETDESKWALLPAPER,
@@ -242,6 +247,18 @@ impl DesktopLayerHost for WinDesktopLayerHost {
 }
 
 #[cfg(target_os = "windows")]
+fn is_child_and_parent_alive(hwnd_raw: isize) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let parent = GetParent(hwnd).unwrap_or_default();
+        !parent.is_invalid() && IsWindow(Some(parent)).as_bool()
+    }
+}
+
+#[cfg(target_os = "windows")]
 struct DesktopContainerTarget {
     mode: WinDesktopInjectionMode,
     parent_hwnd: HWND,
@@ -256,7 +273,6 @@ struct RawMonitorRecord {
     is_primary: bool,
 }
 
-/// 从 Windows CCD (`QueryDisplayConfig`) 提取每个 GDI 视图名（如 `\\.\DISPLAY1`）关联的物理显示器硬件路径与型号名。
 #[cfg(target_os = "windows")]
 struct CcdTargetHardwareInfo {
     device_paths: Vec<String>,
@@ -375,7 +391,6 @@ fn enumerate_physical_displays() -> Result<Vec<DisplayInfo>, PlatformError> {
         return Err(PlatformError::new("未检测到任何活动显示器"));
     }
 
-    // 排序仅用于生成面向人类易读的展示序号 display_index（1, 2, ...），绝不决定设备硬件身份 DisplayId
     records.sort_by(|a, b| {
         b.is_primary
             .cmp(&a.is_primary)
@@ -386,7 +401,6 @@ fn enumerate_physical_displays() -> Result<Vec<DisplayInfo>, PlatformError> {
 
     let ccd_map = query_ccd_hardware_map();
 
-    // 为每块屏幕生成候选硬件路径，并检查是否存在跨屏幕路径重复或缺失
     let candidate_paths: Vec<Option<String>> = records
         .iter()
         .map(|rec| {
@@ -422,12 +436,10 @@ fn enumerate_physical_displays() -> Result<Vec<DisplayInfo>, PlatformError> {
                 .unwrap_or_else(|| rec.gdi_device_name.clone());
 
             let (id, identity_reliable) = match &candidate_paths[idx] {
-                Some(hw_path) if path_counts.get(hw_path.as_str()) == Some(&1) => (
-                    DisplayId::new(format!("win-path:{hw_path}")),
-                    true,
-                ),
+                Some(hw_path) if path_counts.get(hw_path.as_str()) == Some(&1) => {
+                    (DisplayId::new(format!("win-path:{hw_path}")), true)
+                }
                 _ => (
-                    // 缺失硬件路径或同型号路径冲突时：绝不按序号猜测，标记为不可靠身份以便提示用户确认
                     DisplayId::new(format!("win-unidentified:{gdi_lower}")),
                     false,
                 ),
@@ -488,7 +500,6 @@ unsafe extern "system" fn monitor_enum_proc(
     BOOL(1)
 }
 
-/// 唤醒 `Progman` 桌面工作层，并自动识别 Windows 11 24H2+ 分层桌面与传统 `WorkerW` 桌面。
 #[cfg(target_os = "windows")]
 fn discover_desktop_container() -> Result<DesktopContainerTarget, PlatformError> {
     unsafe {
@@ -651,7 +662,7 @@ fn ensure_display_canvas_mounted(
     surfaces: &SharedSurfaceRegistry,
     display: &DisplayInfo,
     target: &DesktopContainerTarget,
-) -> Result<HWND, PlatformError> {
+) -> Result<(HWND, HostMountPlacement), PlatformError> {
     ensure_canvas_class_registered()?;
 
     unsafe {
@@ -661,7 +672,19 @@ fn ensure_display_canvas_mounted(
         };
         let _ = ScreenToClient(target.parent_hwnd, &raw mut top_left);
 
-        let existing_valid = surfaces.window_handle_raw(&display.id).and_then(|raw| {
+        let placement = HostMountPlacement {
+            parent_hwnd_raw: target.parent_hwnd.0 as isize,
+            insert_after_hwnd_raw: target.insert_after_hwnd.0 as isize,
+            client_x: top_left.x,
+            client_y: top_left.y,
+            width: display.bounds.width,
+            height: display.bounds.height,
+        };
+
+        let existing = surfaces.window_handles_raw(&display.id);
+        let active_video_raw = existing.and_then(|(_, v)| v);
+
+        let existing_valid = existing.and_then(|(raw, _)| {
             let hwnd = HWND(raw as *mut c_void);
             if IsWindow(Some(hwnd)).as_bool() {
                 let current_parent = GetParent(hwnd).unwrap_or_default();
@@ -684,11 +707,12 @@ fn ensure_display_canvas_mounted(
                 ex_style |= WS_EX_LAYERED;
             }
 
+            // 注意：初始不带 WS_VISIBLE，只有绑定了静态位图时才由 set_bitmap 显示，避免空窗口黑框闪现
             let created = CreateWindowExW(
                 ex_style,
                 w!("DozeWallHostCanvas"),
                 w!("DozeWallCanvas"),
-                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
                 top_left.x,
                 top_left.y,
                 display.bounds.width as i32,
@@ -710,6 +734,15 @@ fn ensure_display_canvas_mounted(
             created
         };
 
+        // 定位 GDI 承载窗口（若当前正在放视频，不强制把已隐藏的 GDI 窗口重新 SWP_SHOWWINDOW）
+        let gdi_flags = if active_video_raw.is_some()
+            || GetWindowLongPtrW(hwnd, GWLP_USERDATA) == 0
+        {
+            SWP_NOACTIVATE
+        } else {
+            SWP_NOACTIVATE | SWP_SHOWWINDOW
+        };
+
         SetWindowPos(
             hwnd,
             Some(target.insert_after_hwnd),
@@ -717,11 +750,27 @@ fn ensure_display_canvas_mounted(
             top_left.y,
             display.bounds.width as i32,
             display.bounds.height as i32,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            gdi_flags,
         )
         .map_err(|e| PlatformError::new(format!("调整壁纸窗口图层顺序与尺寸失败: {e}")))?;
 
-        Ok(hwnd)
+        // 若该屏幕当前有正在显示的 DirectComposition 视频窗口，同步校准其坐标（应对主副屏平移）
+        if let Some(vid_raw) = active_video_raw {
+            let vid_hwnd = HWND(vid_raw as *mut c_void);
+            if IsWindow(Some(vid_hwnd)).as_bool() {
+                let _ = SetWindowPos(
+                    vid_hwnd,
+                    Some(target.insert_after_hwnd),
+                    top_left.x,
+                    top_left.y,
+                    display.bounds.width as i32,
+                    display.bounds.height as i32,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+
+        Ok((hwnd, placement))
     }
 }
 

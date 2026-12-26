@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 #[cfg(target_os = "windows")]
+use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup};
+#[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
@@ -32,29 +34,46 @@ use windows::core::{BOOL, w};
 const WM_DOZEWALL_SHELL_RESTARTED: u32 = WM_APP + 1;
 #[cfg(target_os = "windows")]
 const WM_DOZEWALL_DISPLAY_LAYOUT_CHANGED: u32 = WM_APP + 2;
+#[cfg(target_os = "windows")]
+const WM_DOZEWALL_MEDIA_CALLBACK: u32 = WM_APP + 3;
 
 #[cfg(target_os = "windows")]
 static MAIN_LOOP_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 #[cfg(target_os = "windows")]
 static TASKBAR_CREATED_MSG_ID: AtomicU32 = AtomicU32::new(0);
 
-/// Windows 系统桌面拓扑与外壳生命周期事件（严格区分“资源管理器重启”与“显示器布局变化”）。
+/// Windows 系统桌面拓扑、外壳与异步媒体引擎通知事件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WinDesktopEvent {
     /// Windows 资源管理器（`explorer.exe`）重启，原有桌面父窗口已重建。
     ShellRestarted,
     /// 显示器插拔、主副屏切换、坐标重排或分辨率/缩放改变。
     DisplayLayoutChanged,
+    /// 后台 Media Foundation 视频引擎投递了新的异步状态通知。
+    MediaEngineNotification,
 }
 
-/// Windows 平台进程级运行环境守卫（负责高分屏物理像素感知与单线程 COM 生命周期托管）。
+/// 由 Media Foundation 后台线程调用，无阻塞唤醒主事件循环处理异步媒体状态。
+#[cfg(target_os = "windows")]
+pub fn notify_main_loop_media_event() {
+    let tid = MAIN_LOOP_THREAD_ID.load(Ordering::SeqCst);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_DOZEWALL_MEDIA_CALLBACK, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+/// Windows 平台进程级运行环境守卫（负责高分屏物理像素感知、COM 与 Media Foundation 生命周期托管）。
 pub struct WinProcessGuard {
+    #[cfg(target_os = "windows")]
+    mf_started: bool,
     #[cfg(target_os = "windows")]
     com_uninit_needed: bool,
 }
 
 impl WinProcessGuard {
-    /// 初始化 Per-Monitor V2 高分屏物理像素感知与 COM 环境。
+    /// 初始化 Per-Monitor V2 高分屏物理像素感知、COM 与轻量级 Media Foundation（免网络套接字开销）。
     pub fn init() -> Result<Self, PlatformError> {
         #[cfg(target_os = "windows")]
         unsafe {
@@ -67,7 +86,15 @@ impl WinProcessGuard {
                 )));
             }
 
+            if let Err(err) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+                CoUninitialize();
+                return Err(PlatformError::new(format!(
+                    "初始化 Windows Media Foundation 硬件媒体子系统失败: {err}"
+                )));
+            }
+
             Ok(Self {
+                mf_started: true,
                 com_uninit_needed: true,
             })
         }
@@ -82,15 +109,18 @@ impl WinProcessGuard {
 impl Drop for WinProcessGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
-        if self.com_uninit_needed {
-            unsafe {
+        unsafe {
+            if self.mf_started {
+                let _ = MFShutdown();
+            }
+            if self.com_uninit_needed {
                 CoUninitialize();
             }
         }
     }
 }
 
-/// 运行零轮询阻塞式 Win32 消息循环，将桌面外壳重启与屏幕布局变更分发给调度器。
+/// 运行零轮询阻塞式 Win32 消息循环，分发桌面外壳重启、屏幕布局变更与异步视频就绪通知。
 pub fn run_event_loop<F>(mut on_desktop_event: F) -> Result<(), PlatformError>
 where
     F: FnMut(WinDesktopEvent),
@@ -99,6 +129,8 @@ where
     unsafe {
         let thread_id = GetCurrentThreadId();
         MAIN_LOOP_THREAD_ID.store(thread_id, Ordering::SeqCst);
+        // 启动循环前先主动触发一次异步媒体队列排空，避免在进入循环前已到达极快的本地流回调被遗漏
+        on_desktop_event(WinDesktopEvent::MediaEngineNotification);
 
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
 
@@ -121,6 +153,10 @@ where
                 }
                 WM_DOZEWALL_DISPLAY_LAYOUT_CHANGED => {
                     on_desktop_event(WinDesktopEvent::DisplayLayoutChanged);
+                    continue;
+                }
+                WM_DOZEWALL_MEDIA_CALLBACK => {
+                    on_desktop_event(WinDesktopEvent::MediaEngineNotification);
                     continue;
                 }
                 _ => {}
