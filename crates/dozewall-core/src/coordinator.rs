@@ -93,6 +93,7 @@ pub struct WallpaperCoordinator<H, R, P> {
     renderer: R,
     probe: P,
     policy: PowerPolicy,
+    manual_paused: bool,
     slots: HashMap<DisplayId, ScreenSlot>,
 }
 
@@ -108,8 +109,19 @@ where
             renderer,
             probe,
             policy,
+            manual_paused: false,
             slots: HashMap::new(),
         }
+    }
+
+    /// 返回当前是否处于用户手动暂停状态。
+    pub fn is_manual_paused(&self) -> bool {
+        self.manual_paused
+    }
+
+    /// 返回当前生效的省电与遮挡休眠策略。
+    pub fn power_policy(&self) -> PowerPolicy {
+        self.policy
     }
 
     /// 获取底层桌面宿主只读引用（用于查询当前生效的平台桌面挂载模式等诊断信息）。
@@ -260,6 +272,15 @@ where
                 }
                 DaemonResponse::Ack
             }
+            UiToDaemonCommand::SetManualPause(paused) => {
+                self.manual_paused = paused;
+                if let Err(err) = self.refresh_environment_states() {
+                    return DaemonResponse::Error {
+                        reason: err.to_string(),
+                    };
+                }
+                DaemonResponse::Ack
+            }
             UiToDaemonCommand::ShutdownDaemon => match self.shutdown() {
                 Ok(()) => DaemonResponse::Ack,
                 Err(err) => DaemonResponse::Error {
@@ -285,7 +306,7 @@ where
             slot.reset_retry_budget();
         }
 
-        self.reconcile_online_displays(false)
+        self.reconcile_online_displays(false, true)
     }
 
     /// 当显示器拓扑、主副屏设置、分辨率变化或插拔扩展坞（如收到 `WM_DISPLAYCHANGE`）时调用。
@@ -319,7 +340,7 @@ where
             }
         }
 
-        self.reconcile_with_display_list(&displays, false)
+        self.reconcile_with_display_list(&displays, false, true)
     }
 
     /// 环境巡检：检查窗口存活健康度、遮挡与省电状态，驱动休眠释放、唤醒重建与失败屏幕的退避重试。
@@ -327,18 +348,23 @@ where
         if self.slots.is_empty() {
             return Ok(());
         }
-        self.reconcile_online_displays(true)
+        self.reconcile_online_displays(true, false)
     }
 
-    fn reconcile_online_displays(&mut self, honor_retry_backoff: bool) -> Result<(), PlatformError> {
+    fn reconcile_online_displays(
+        &mut self,
+        honor_retry_backoff: bool,
+        realign_host: bool,
+    ) -> Result<(), PlatformError> {
         let displays = self.host.list_displays()?;
-        self.reconcile_with_display_list(&displays, honor_retry_backoff)
+        self.reconcile_with_display_list(&displays, honor_retry_backoff, realign_host)
     }
 
     fn reconcile_with_display_list(
         &mut self,
         displays: &[DisplayInfo],
         honor_retry_backoff: bool,
+        realign_host: bool,
     ) -> Result<(), PlatformError> {
         let system_env = match self.probe.sample_system_environment() {
             Ok(env) => env,
@@ -361,9 +387,12 @@ where
             if !self.slots.contains_key(&display.id) {
                 continue;
             }
-            if let Err(err) =
-                self.reconcile_single_display(display, system_env, honor_retry_backoff)
-            {
+            if let Err(err) = self.reconcile_single_display(
+                display,
+                system_env,
+                honor_retry_backoff,
+                realign_host,
+            ) {
                 errors.push(format!("显示器 [{}]: {}", display.id, err));
             }
         }
@@ -375,11 +404,26 @@ where
         }
     }
 
+    fn compute_effective_render_state(
+        &self,
+        asset: &WallpaperAsset,
+        system_env: SystemEnvironment,
+        display_env: DisplayEnvironment,
+    ) -> RenderState {
+        let state = decide_render_state(asset, self.policy, system_env, display_env);
+        if self.manual_paused && state == RenderState::Playing {
+            RenderState::PausedKeepFrame
+        } else {
+            state
+        }
+    }
+
     fn reconcile_single_display(
         &mut self,
         display: &DisplayInfo,
         system_env: SystemEnvironment,
         honor_retry_backoff: bool,
+        realign_host: bool,
     ) -> Result<(), PlatformError> {
         let host_alive = self.host.is_host_valid(&display.id);
         if !host_alive
@@ -415,10 +459,17 @@ where
             }
         };
 
+        let desired_for_calc = self
+            .slots
+            .get(&display.id)
+            .expect("slot checked")
+            .desired_wallpaper
+            .clone();
+        let next_target =
+            self.compute_effective_render_state(&desired_for_calc, system_env, display_env);
+
         let (desired, prev_target, res_state, same_active, same_resolution) = {
             let slot = self.slots.get_mut(&display.id).expect("slot checked");
-            let next_target =
-                decide_render_state(&slot.desired_wallpaper, self.policy, system_env, display_env);
             let prev = slot.target_state;
             slot.target_state = next_target;
 
@@ -430,12 +481,6 @@ where
                 slot.rendered_resolution == Some((display.bounds.width, display.bounds.height)),
             )
         };
-
-        let next_target = self
-            .slots
-            .get(&display.id)
-            .expect("slot checked")
-            .target_state;
 
         // 1. 目标为深度休眠：即使当前正处于 Loading 异步加载途中，也立即取消会话、释放缓冲并销毁窗口
         if next_target == RenderState::SuspendedZeroVram {
@@ -454,13 +499,18 @@ where
                 .and_then(|s| s.pending_resolution)
                 == Some((display.bounds.width, display.bounds.height));
             if pending_same_res && host_alive {
-                return self.host.ensure_host_ready(display);
+                if realign_host {
+                    return self.host.ensure_host_ready(display);
+                }
+                return Ok(());
             }
         }
 
         // 3. 画面与分辨率均已就绪
         if res_state == ResourceState::Ready && same_active && same_resolution && host_alive {
-            if let Err(err) = self.host.ensure_host_ready(display) {
+            if realign_host
+                && let Err(err) = self.host.ensure_host_ready(display)
+            {
                 if let Some(slot) = self.slots.get_mut(&display.id) {
                     slot.last_error = Some(OperationError {
                         step: FailureStep::EnsureHost,
@@ -538,7 +588,8 @@ where
             }
         };
 
-        let target_state = decide_render_state(&new_asset, self.policy, system_env, display_env);
+        let target_state =
+            self.compute_effective_render_state(&new_asset, system_env, display_env);
 
         if target_state == RenderState::SuspendedZeroVram {
             if self.slots.contains_key(&display_id) || self.host.is_host_valid(&display_id) {
@@ -1645,5 +1696,154 @@ mod tests {
             ResourceState::Released
         );
         assert!(!coordinator.renderer.states.contains_key(&dev_a));
+    }
+
+    #[test]
+    fn p1_3_dual_monitor_fullscreen_game_suspends_only_covered_display_and_follows_move() {
+        let dev_a = DisplayId::new("win-path:main-a");
+        let dev_b = DisplayId::new("win-path:side-b");
+        let host = FakeHost {
+            displays: vec![
+                make_display("win-path:main-a", 1, 0, 2560, 1440, true),
+                make_display("win-path:side-b", 2, 2560, 1920, 1080, false),
+            ],
+            ..Default::default()
+        };
+
+        let mut coordinator = WallpaperCoordinator::new(
+            host,
+            FakeRenderer::default(),
+            FakeProbe::default(),
+            PowerPolicy::default(),
+        );
+
+        coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
+            display_id: dev_a.clone(),
+            asset: video_asset("main.mp4"),
+        });
+        coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
+            display_id: dev_b.clone(),
+            asset: video_asset("side.mp4"),
+        });
+
+        // 1) 主屏启动全屏游戏，副屏无遮挡 -> 仅主屏进入深度休眠并卸载窗口，副屏继续 Playing
+        coordinator.probe.per_display.insert(
+            dev_a.clone(),
+            DisplayEnvironment {
+                is_occluded: true,
+                has_fullscreen_game: true,
+            },
+        );
+        coordinator.refresh_environment_states().unwrap();
+
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).target_state,
+            RenderState::SuspendedZeroVram
+        );
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).resource_state,
+            ResourceState::Released
+        );
+        assert!(!coordinator.host.mounted_windows.contains_key(&dev_a));
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_b).target_state,
+            RenderState::Playing
+        );
+        assert_eq!(
+            coordinator.renderer.states.get(&dev_b),
+            Some(&RenderState::Playing)
+        );
+
+        // 2) 将全屏游戏移到副屏，主屏露出桌面 -> 主屏自动唤醒恢复播放，副屏转入深度休眠
+        coordinator.probe.per_display.insert(
+            dev_a.clone(),
+            DisplayEnvironment {
+                is_occluded: false,
+                has_fullscreen_game: false,
+            },
+        );
+        coordinator.probe.per_display.insert(
+            dev_b.clone(),
+            DisplayEnvironment {
+                is_occluded: true,
+                has_fullscreen_game: true,
+            },
+        );
+        coordinator.refresh_environment_states().unwrap();
+
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).target_state,
+            RenderState::Playing
+        );
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).resource_state,
+            ResourceState::Ready
+        );
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_b).target_state,
+            RenderState::SuspendedZeroVram
+        );
+        assert!(!coordinator.host.mounted_windows.contains_key(&dev_b));
+    }
+
+    #[test]
+    fn manual_pause_freezes_video_and_lockscreen_still_overrides_to_suspend() {
+        let dev_a = DisplayId::new("win-path:main-a");
+        let host = FakeHost {
+            displays: vec![make_display("win-path:main-a", 1, 0, 2560, 1440, true)],
+            ..Default::default()
+        };
+
+        let mut coordinator = WallpaperCoordinator::new(
+            host,
+            FakeRenderer::default(),
+            FakeProbe::default(),
+            PowerPolicy::default(),
+        );
+
+        coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
+            display_id: dev_a.clone(),
+            asset: video_asset("live.mp4"),
+        });
+        assert_eq!(
+            coordinator.renderer.states.get(&dev_a),
+            Some(&RenderState::Playing)
+        );
+
+        // 手动暂停 -> 冻结当前帧
+        assert_eq!(
+            coordinator.handle_command(UiToDaemonCommand::SetManualPause(true)),
+            DaemonResponse::Ack
+        );
+        assert!(coordinator.is_manual_paused());
+        assert_eq!(
+            coordinator.renderer.states.get(&dev_a),
+            Some(&RenderState::PausedKeepFrame)
+        );
+
+        // 手动暂停期间锁屏 -> 依然升级为深度休眠释放显存
+        coordinator.probe.sys_env.is_session_locked_or_display_off = true;
+        coordinator.refresh_environment_states().unwrap();
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).resource_state,
+            ResourceState::Released
+        );
+
+        // 解锁后保持在用户要求的手动暂停态；点恢复后重新 Playing
+        coordinator.probe.sys_env.is_session_locked_or_display_off = false;
+        coordinator.refresh_environment_states().unwrap();
+        assert_eq!(
+            coordinator.renderer.states.get(&dev_a),
+            Some(&RenderState::PausedKeepFrame)
+        );
+
+        assert_eq!(
+            coordinator.handle_command(UiToDaemonCommand::SetManualPause(false)),
+            DaemonResponse::Ack
+        );
+        assert_eq!(
+            coordinator.renderer.states.get(&dev_a),
+            Some(&RenderState::Playing)
+        );
     }
 }

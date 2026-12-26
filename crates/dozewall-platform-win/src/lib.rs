@@ -13,6 +13,7 @@ pub mod media_renderer;
 mod mf_video;
 pub mod runtime;
 pub mod surface_registry;
+pub mod tray;
 mod wic_image;
 
 use desktop_host::WinDesktopLayerHost;

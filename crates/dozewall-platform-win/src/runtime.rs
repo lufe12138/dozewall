@@ -5,7 +5,7 @@ use std::ffi::c_void;
 #[cfg(target_os = "windows")]
 use std::sync::Once;
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -14,7 +14,9 @@ use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutd
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 #[cfg(target_os = "windows")]
-use windows::Win32::System::Console::SetConsoleCtrlHandler;
+use windows::Win32::System::Console::{
+    ATTACH_PARENT_PROCESS, AttachConsole, SetConsoleCtrlHandler,
+};
 #[cfg(target_os = "windows")]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 #[cfg(target_os = "windows")]
@@ -22,6 +24,12 @@ use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     PROCESS_MEMORY_COUNTERS_EX2,
 };
+#[cfg(target_os = "windows")]
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+#[cfg(target_os = "windows")]
+use windows::Win32::System::SystemInformation::GetLocalTime;
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Threading::GetCurrentProcess;
 #[cfg(target_os = "windows")]
@@ -31,9 +39,10 @@ use windows::Win32::UI::HiDpi::{
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow,
-    KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetTimer, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE,
-    WM_TIMER, WNDCLASSW,
+    KillTimer, MSG, PBT_APMPOWERSTATUSCHANGE, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetTimer, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_CLOSE, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 #[cfg(target_os = "windows")]
 use windows::core::{BOOL, w};
@@ -49,7 +58,19 @@ const WM_DOZEWALL_REQUEST_QUIT: u32 = WM_APP + 4;
 #[cfg(target_os = "windows")]
 const WM_DOZEWALL_DIAGNOSTICS_TICK: u32 = WM_APP + 5;
 #[cfg(target_os = "windows")]
+const WM_DOZEWALL_ENV_CHECK_TICK: u32 = WM_APP + 6;
+#[cfg(target_os = "windows")]
+pub(crate) const WM_DOZEWALL_TRAY_CALLBACK: u32 = WM_APP + 7;
+#[cfg(target_os = "windows")]
+const WM_DOZEWALL_TRAY_MENU: u32 = WM_APP + 8;
+#[cfg(target_os = "windows")]
+const WM_DOZEWALL_TRAY_DBLCLICK: u32 = WM_APP + 9;
+#[cfg(target_os = "windows")]
 const DIAGNOSTICS_TIMER_ID: usize = 1;
+#[cfg(target_os = "windows")]
+const ENVIRONMENT_TIMER_ID: usize = 2;
+#[cfg(target_os = "windows")]
+const ENVIRONMENT_POLL_INTERVAL_MS: u32 = 500;
 
 /// 当前进程的系统物理内存与提交内存快照（字节）。
 #[derive(Debug, Clone, Copy, Default)]
@@ -66,18 +87,73 @@ pub struct ProcessMemorySnapshot {
 static WATCHER_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 #[cfg(target_os = "windows")]
 static TASKBAR_CREATED_MSG_ID: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "windows")]
+static SESSION_LOCKED: AtomicBool = AtomicBool::new(false);
 
-/// Windows 系统桌面拓扑、外壳与异步媒体引擎通知事件。
+/// Windows 系统桌面拓扑、外壳、环境巡检、托盘交互与异步媒体引擎通知事件。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WinDesktopEvent {
-    /// Windows 资源管理器（`explorer.exe`）重启，原有桌面父窗口已重建。
+    /// Windows 资源管理器（`explorer.exe`）重启，原有桌面父窗口与系统托盘已重建。
     ShellRestarted,
     /// 显示器插拔、主副屏切换、坐标重排或分辨率/缩放改变。
     DisplayLayoutChanged,
-    /// 后台 Media Foundation 视频引擎投递了新的异步状态通知。
+    /// 后台视频引擎投递了新的异步状态通知。
     MediaEngineNotification,
     /// 一次性稳态诊断采样定时器到期（用于视频起播稳定后输出内存与显存基线）。
     DiagnosticsTimer,
+    /// 环境巡检触发（定时 500ms 窗口遮挡检测，或锁屏/解锁/电源切换立即触发）。
+    EnvironmentCheckTick,
+    /// 用户右键点击系统托盘图标，请求弹出控制菜单。
+    TrayContextMenuRequested,
+    /// 用户左键双击系统托盘图标，快捷打开状态与内存体检。
+    TrayDoubleClicked,
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn watcher_hwnd_raw() -> isize {
+    WATCHER_HWND_RAW.load(Ordering::SeqCst)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn is_session_locked() -> bool {
+    SESSION_LOCKED.load(Ordering::SeqCst)
+}
+
+/// 若进程从终端（如 PowerShell / CMD）启动，尝试附着父终端以便输出 `--help` 或设备枚举结果；
+/// 双击启动或脱离终端时静默忽略，绝不弹出多余黑框控制台。
+pub fn try_attach_parent_console() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+/// 向主事件循环投递安全退出消息（供托盘菜单“退出并恢复原桌面”调用）。
+pub fn request_quit() {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = WATCHER_HWND_RAW.load(Ordering::SeqCst);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut c_void);
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_DOZEWALL_REQUEST_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+/// 返回本地时间 `HH:MM:SS` 文本（用于记录遮挡暂停与深度休眠切换历史）。
+pub fn local_time_hms() -> String {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let st = GetLocalTime();
+        format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        "00:00:00".to_string()
+    }
 }
 
 /// 采集当前后台进程的实时内存占用快照。
@@ -165,6 +241,8 @@ pub struct WinProcessGuard {
     #[cfg(target_os = "windows")]
     watcher_hwnd_raw: isize,
     #[cfg(target_os = "windows")]
+    wts_registered: bool,
+    #[cfg(target_os = "windows")]
     mf_started: bool,
     #[cfg(target_os = "windows")]
     com_uninit_needed: bool,
@@ -204,9 +282,13 @@ impl WinProcessGuard {
             };
             let raw = watcher_hwnd.0 as isize;
             WATCHER_HWND_RAW.store(raw, Ordering::SeqCst);
+            SESSION_LOCKED.store(false, Ordering::SeqCst);
+            let wts_registered =
+                WTSRegisterSessionNotification(watcher_hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
 
             Ok(Self {
                 watcher_hwnd_raw: raw,
+                wts_registered,
                 mf_started: true,
                 com_uninit_needed: true,
             })
@@ -226,6 +308,9 @@ impl Drop for WinProcessGuard {
             WATCHER_HWND_RAW.store(0, Ordering::SeqCst);
             if self.watcher_hwnd_raw != 0 {
                 let hwnd = HWND(self.watcher_hwnd_raw as *mut c_void);
+                if self.wts_registered && IsWindow(Some(hwnd)).as_bool() {
+                    let _ = WTSUnRegisterSessionNotification(hwnd);
+                }
                 if IsWindow(Some(hwnd)).as_bool() {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -248,6 +333,16 @@ where
     #[cfg(target_os = "windows")]
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
+        let watcher_raw = WATCHER_HWND_RAW.load(Ordering::SeqCst);
+        let watcher_hwnd = HWND(watcher_raw as *mut c_void);
+        if watcher_raw != 0 {
+            let _ = SetTimer(
+                Some(watcher_hwnd),
+                ENVIRONMENT_TIMER_ID,
+                ENVIRONMENT_POLL_INTERVAL_MS,
+                None,
+            );
+        }
         // 进入阻塞等待前先排空一次在初始化阶段可能已经到达的异步媒体事件
         on_desktop_event(WinDesktopEvent::MediaEngineNotification);
 
@@ -275,6 +370,18 @@ where
                     on_desktop_event(WinDesktopEvent::DiagnosticsTimer);
                     continue;
                 }
+                WM_DOZEWALL_ENV_CHECK_TICK => {
+                    on_desktop_event(WinDesktopEvent::EnvironmentCheckTick);
+                    continue;
+                }
+                WM_DOZEWALL_TRAY_MENU => {
+                    on_desktop_event(WinDesktopEvent::TrayContextMenuRequested);
+                    continue;
+                }
+                WM_DOZEWALL_TRAY_DBLCLICK => {
+                    on_desktop_event(WinDesktopEvent::TrayDoubleClicked);
+                    continue;
+                }
                 WM_DOZEWALL_REQUEST_QUIT => {
                     PostQuitMessage(0);
                     continue;
@@ -286,6 +393,10 @@ where
             DispatchMessageW(&raw const msg);
         }
 
+        if watcher_raw != 0 && IsWindow(Some(watcher_hwnd)).as_bool() {
+            let _ = KillTimer(Some(watcher_hwnd), ENVIRONMENT_TIMER_ID);
+            let _ = KillTimer(Some(watcher_hwnd), DIAGNOSTICS_TIMER_ID);
+        }
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), false);
         Ok(())
     }
@@ -377,15 +488,85 @@ unsafe extern "system" fn watcher_wnd_proc(
         return LRESULT(0);
     }
 
-    if msg == WM_TIMER && wparam.0 == DIAGNOSTICS_TIMER_ID {
+    if msg == WM_TIMER {
+        if wparam.0 == DIAGNOSTICS_TIMER_ID {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), DIAGNOSTICS_TIMER_ID);
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_DOZEWALL_DIAGNOSTICS_TICK,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            return LRESULT(0);
+        }
+        if wparam.0 == ENVIRONMENT_TIMER_ID {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_DOZEWALL_ENV_CHECK_TICK,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            return LRESULT(0);
+        }
+    }
+
+    if msg == WM_WTSSESSION_CHANGE {
+        let event_code = wparam.0 as u32;
+        if event_code == WTS_SESSION_LOCK {
+            SESSION_LOCKED.store(true, Ordering::SeqCst);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_DOZEWALL_ENV_CHECK_TICK,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            return LRESULT(0);
+        }
+        if event_code == WTS_SESSION_UNLOCK {
+            SESSION_LOCKED.store(false, Ordering::SeqCst);
+            unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_DOZEWALL_ENV_CHECK_TICK,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            return LRESULT(0);
+        }
+    }
+
+    if msg == WM_POWERBROADCAST && wparam.0 as u32 == PBT_APMPOWERSTATUSCHANGE {
         unsafe {
-            let _ = KillTimer(Some(hwnd), DIAGNOSTICS_TIMER_ID);
             let _ = PostMessageW(
                 Some(hwnd),
-                WM_DOZEWALL_DIAGNOSTICS_TICK,
+                WM_DOZEWALL_ENV_CHECK_TICK,
                 WPARAM(0),
                 LPARAM(0),
             );
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_DOZEWALL_TRAY_CALLBACK {
+        let mouse_msg = (lparam.0 & 0xFFFF) as u32;
+        if mouse_msg == WM_RBUTTONUP {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_DOZEWALL_TRAY_MENU, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
+        }
+        if mouse_msg == WM_LBUTTONDBLCLK {
+            unsafe {
+                let _ = PostMessageW(Some(hwnd), WM_DOZEWALL_TRAY_DBLCLICK, WPARAM(0), LPARAM(0));
+            }
+            return LRESULT(0);
         }
         return LRESULT(0);
     }

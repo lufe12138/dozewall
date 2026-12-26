@@ -18,6 +18,8 @@ pub enum UiToDaemonCommand {
     },
     /// 更新遮挡暂停与电池省电策略。
     UpdatePowerPolicy(PowerPolicy),
+    /// 手动暂停或恢复动态壁纸播放（由托盘菜单或管理界面触发，不与自动遮挡检测冲突）。
+    SetManualPause(bool),
     /// 请求常驻后台安全退出并清理所有桌面挂载窗口。
     ShutdownDaemon,
 }
