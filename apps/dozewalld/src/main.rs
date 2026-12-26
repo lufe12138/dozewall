@@ -338,6 +338,7 @@ fn main() -> ExitCode {
                         .gpu_non_local_usage_bytes
                         .map(|b| format!("{:.1} MiB", bytes_to_mib(b)))
                         .unwrap_or_else(|| "未知".to_string());
+                    println!("视频播放内核: {}", diag.engine_label);
                     println!(
                         "视频与屏幕: 视频原生分辨率 = {res_str} -> 目标屏幕 = {}x{}",
                         diag.target_size.0, diag.target_size.1

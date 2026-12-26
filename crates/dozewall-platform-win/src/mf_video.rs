@@ -64,6 +64,8 @@ use windows::core::{BSTR, HSTRING, Interface, PCWSTR, implement, w};
 /// 单个活动视频会话的硬件解码与显存诊断快照（供实机排障与性能基线采集使用）。
 #[derive(Debug, Clone, Default)]
 pub struct VideoDiagnostics {
+    /// 当前生效的视频播放引擎标识（例如 D3D11 零拷贝直出 或 MediaEngine 全能引擎）。
+    pub engine_label: &'static str,
     /// 视频原生宽高像素（例如 3840x2160）。
     pub native_size: Option<(u32, u32)>,
     /// 目标屏幕物理宽高像素（例如 2560x1440）。
@@ -80,7 +82,7 @@ pub struct VideoDiagnostics {
     pub gpu_non_local_usage_bytes: Option<u64>,
 }
 
-/// 后台 Media Foundation 工作线程向主事件循环线程投递的原始内部通知。
+/// 后台视频引擎工作线程向主事件循环线程投递的原始内部通知。
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone)]
 pub enum RawMfEngineSignal {
@@ -90,8 +92,12 @@ pub enum RawMfEngineSignal {
     CanPlay,
     /// 播放到达流末尾（用于循环播放兜底保障）。
     Ended,
+    /// 极简 D3D11 零拷贝直出引擎在冷门编码或驱动环境下初始化受限，请求无感回退至 `IMFMediaEngine`。
+    FallbackToMediaEngine { reason: String },
     /// 异步加载或解码发生错误。
     Error { code: u32, hresult: u32 },
+    /// 携带文本说明的异步错误（用于非 MediaEngine 内部错误上报）。
+    ErrorMessage { reason: String },
 }
 
 #[cfg(target_os = "windows")]
@@ -154,7 +160,7 @@ impl IMFMediaEngineNotify_Impl for MediaEngineCallback_Impl {
 
 /// 根据文件扩展名推断对应的 MIME Content-Type，帮助 Media Foundation Source Resolver 识别字节流容器。
 #[cfg(target_os = "windows")]
-fn infer_video_mime_type(path: &Path) -> &'static str {
+pub(crate) fn infer_video_mime_type(path: &Path) -> &'static str {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -172,12 +178,66 @@ fn infer_video_mime_type(path: &Path) -> &'static str {
     }
 }
 
+/// 查询指定 `ID3D11Device` 对应物理显卡的型号、显存容量与当前进程本地/共享显存使用量。
+#[cfg(target_os = "windows")]
+pub(crate) fn fill_d3d_adapter_diagnostics(d3d_device: &ID3D11Device, diag: &mut VideoDiagnostics) {
+    unsafe {
+        if let Ok(dxgi_dev) = d3d_device.cast::<IDXGIDevice>()
+            && let Ok(adapter) = dxgi_dev.GetAdapter()
+        {
+            if let Ok(adapter1) = adapter.cast::<IDXGIAdapter1>()
+                && let Ok(desc) = adapter1.GetDesc1()
+            {
+                let end = desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..end])
+                    .trim()
+                    .to_string();
+                if !name.is_empty() {
+                    diag.gpu_name = Some(name);
+                }
+                diag.gpu_dedicated_capacity_bytes = Some(desc.DedicatedVideoMemory as u64);
+                diag.gpu_shared_capacity_bytes = Some(desc.SharedSystemMemory as u64);
+            }
+
+            if let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() {
+                let mut local_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                if adapter3
+                    .QueryVideoMemoryInfo(
+                        0,
+                        DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                        &raw mut local_info,
+                    )
+                    .is_ok()
+                {
+                    diag.gpu_local_usage_bytes = Some(local_info.CurrentUsage);
+                }
+
+                let mut non_local_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                if adapter3
+                    .QueryVideoMemoryInfo(
+                        0,
+                        DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                        &raw mut non_local_info,
+                    )
+                    .is_ok()
+                {
+                    diag.gpu_non_local_usage_bytes = Some(non_local_info.CurrentUsage);
+                }
+            }
+        }
+    }
+}
+
 /// 单块显示器的独立硬件解码视频会话（`D3D11 Video Device` + `DXGI Manager` + `IMFMediaEngineEx` `PLAYBACK_HWND`）。
 ///
 /// 采用与静态壁纸完全一致且已在真机验证可见的 24H2 分层子窗口 / 传统 WorkerW 子窗口模式，
 /// 由 MediaEngine 内部创建并管理硬件加速 D3D11 交换链直接向该窗口呈现帧，彻底避免 DirectComposition Target 与 24H2 `WS_EX_LAYERED` 互斥隐形问题。
 #[cfg(target_os = "windows")]
-pub struct WinVideoSession {
+pub struct MfVideoSession {
     pub request_id: u64,
     pub scale_mode: ScaleMode,
     video_hwnd: HWND,
@@ -189,9 +249,9 @@ pub struct WinVideoSession {
 }
 
 #[cfg(target_os = "windows")]
-impl std::fmt::Debug for WinVideoSession {
+impl std::fmt::Debug for MfVideoSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WinVideoSession")
+        f.debug_struct("MfVideoSession")
             .field("request_id", &self.request_id)
             .field("video_hwnd", &self.video_hwnd)
             .finish()
@@ -199,7 +259,7 @@ impl std::fmt::Debug for WinVideoSession {
 }
 
 #[cfg(target_os = "windows")]
-impl WinVideoSession {
+impl MfVideoSession {
     /// 创建异步硬件视频播放会话，写入字节流 MIME 属性并显式调用 `Load()` 启动硬件解码流水线。
     pub fn start_async(
         display_id: DisplayId,
@@ -373,6 +433,7 @@ impl WinVideoSession {
     /// 采集当前视频会话的真实分辨率、显卡型号与本地/共享显存使用情况。
     pub fn query_diagnostics(&self) -> VideoDiagnostics {
         let mut diag = VideoDiagnostics {
+            engine_label: "MediaEngine 全能引擎 (IMFMediaEngine)",
             target_size: (self.placement.width, self.placement.height),
             ..Default::default()
         };
@@ -389,56 +450,9 @@ impl WinVideoSession {
             {
                 diag.native_size = Some((vid_w, vid_h));
             }
-
-            if let Ok(dxgi_dev) = self.d3d_device.cast::<IDXGIDevice>()
-                && let Ok(adapter) = dxgi_dev.GetAdapter()
-            {
-                if let Ok(adapter1) = adapter.cast::<IDXGIAdapter1>()
-                    && let Ok(desc) = adapter1.GetDesc1()
-                {
-                    let end = desc
-                        .Description
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(desc.Description.len());
-                    let name = String::from_utf16_lossy(&desc.Description[..end])
-                        .trim()
-                        .to_string();
-                    if !name.is_empty() {
-                        diag.gpu_name = Some(name);
-                    }
-                    diag.gpu_dedicated_capacity_bytes = Some(desc.DedicatedVideoMemory as u64);
-                    diag.gpu_shared_capacity_bytes = Some(desc.SharedSystemMemory as u64);
-                }
-
-                if let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() {
-                    let mut local_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                    if adapter3
-                        .QueryVideoMemoryInfo(
-                            0,
-                            DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                            &raw mut local_info,
-                        )
-                        .is_ok()
-                    {
-                        diag.gpu_local_usage_bytes = Some(local_info.CurrentUsage);
-                    }
-
-                    let mut non_local_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                    if adapter3
-                        .QueryVideoMemoryInfo(
-                            0,
-                            DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
-                            &raw mut non_local_info,
-                        )
-                        .is_ok()
-                    {
-                        diag.gpu_non_local_usage_bytes = Some(non_local_info.CurrentUsage);
-                    }
-                }
-            }
         }
 
+        fill_d3d_adapter_diagnostics(&self.d3d_device, &mut diag);
         diag
     }
 
@@ -582,7 +596,7 @@ impl WinVideoSession {
 }
 
 #[cfg(target_os = "windows")]
-impl Drop for WinVideoSession {
+impl Drop for MfVideoSession {
     fn drop(&mut self) {
         unsafe {
             let _ = self.media_engine.Pause();
@@ -595,7 +609,7 @@ impl Drop for WinVideoSession {
 }
 
 #[cfg(target_os = "windows")]
-fn ensure_video_window_class_registered() -> Result<(), PlatformError> {
+pub(crate) fn ensure_video_window_class_registered() -> Result<(), PlatformError> {
     static REGISTER_VIDEO_ONCE: Once = Once::new();
     let mut reg_err: Option<String> = None;
 
@@ -623,7 +637,7 @@ fn ensure_video_window_class_registered() -> Result<(), PlatformError> {
 }
 
 #[cfg(target_os = "windows")]
-fn create_hidden_video_child_window(placement: &HostMountPlacement) -> Result<HWND, PlatformError> {
+pub(crate) fn create_hidden_video_child_window(placement: &HostMountPlacement) -> Result<HWND, PlatformError> {
     unsafe {
         let parent_hwnd = HWND(placement.parent_hwnd_raw as *mut c_void);
         if parent_hwnd.is_invalid() || !IsWindow(Some(parent_hwnd)).as_bool() {

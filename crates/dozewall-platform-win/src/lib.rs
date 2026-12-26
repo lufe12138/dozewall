@@ -6,6 +6,7 @@
 //! - `environment_probe`：分屏网格窗口遮挡检测、全屏游戏识别与电池省电状态采样（阶段三）。
 //! - `runtime`：高分屏物理像素感知、COM / Media Foundation 守卫、零轮询系统消息循环与异步媒体通知唤醒。
 
+mod d3d_video;
 pub mod desktop_host;
 pub mod environment_probe;
 pub mod media_renderer;
