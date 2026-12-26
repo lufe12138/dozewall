@@ -31,6 +31,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Multithread,
 };
 #[cfg(target_os = "windows")]
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1, IDXGIAdapter3, IDXGIDevice,
+};
+#[cfg(target_os = "windows")]
 use windows::Win32::Media::MediaFoundation::{
     CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFMediaEngine, IMFMediaEngineClassFactory,
     IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, IMFDXGIDeviceManager,
@@ -38,7 +43,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MEDIA_ENGINE_CREATEFLAGS, MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT_CANPLAY,
     MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_FORMATCHANGE,
     MF_MEDIA_ENGINE_EVENT_LOADEDDATA, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
-    MF_MEDIA_ENGINE_FORCEMUTE, MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC,
+    MF_MEDIA_ENGINE_FORCEMUTE, MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_MEDIA_ENGINE_PRELOAD_METADATA,
     MF_OPENMODE_FAIL_IF_NOT_EXIST, MFARGB, MFCreateAttributes, MFCreateDXGIDeviceManager,
     MFCreateFile, MFVideoNormalizedRect,
 };
@@ -55,6 +60,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 #[cfg(target_os = "windows")]
 use windows::core::{BSTR, HSTRING, Interface, PCWSTR, implement, w};
+
+/// 单个活动视频会话的硬件解码与显存诊断快照（供实机排障与性能基线采集使用）。
+#[derive(Debug, Clone, Default)]
+pub struct VideoDiagnostics {
+    /// 视频原生宽高像素（例如 3840x2160）。
+    pub native_size: Option<(u32, u32)>,
+    /// 目标屏幕物理宽高像素（例如 2560x1440）。
+    pub target_size: (u32, u32),
+    /// 执行硬件视频解码的显卡名称。
+    pub gpu_name: Option<String>,
+    /// 该显卡的物理专用显存总量（字节；核显通常 <= 512 MiB，独显通常 >= 2048 MiB）。
+    pub gpu_dedicated_capacity_bytes: Option<u64>,
+    /// 该显卡可借用的系统共享显存上限（字节）。
+    pub gpu_shared_capacity_bytes: Option<u64>,
+    /// 本进程当前占用的本地专用显存（字节）。
+    pub gpu_local_usage_bytes: Option<u64>,
+    /// 本进程当前占用的系统共享显存（字节）。
+    pub gpu_non_local_usage_bytes: Option<u64>,
+}
 
 /// 后台 Media Foundation 工作线程向主事件循环线程投递的原始内部通知。
 #[cfg(target_os = "windows")]
@@ -158,7 +182,7 @@ pub struct WinVideoSession {
     pub scale_mode: ScaleMode,
     video_hwnd: HWND,
     placement: HostMountPlacement,
-    _d3d_device: ID3D11Device,
+    d3d_device: ID3D11Device,
     _dxgi_manager: IMFDXGIDeviceManager,
     media_engine: IMFMediaEngine,
     media_engine_ex: IMFMediaEngineEx,
@@ -300,7 +324,9 @@ impl WinVideoSession {
                     .cast()
                     .map_err(|e| PlatformError::new(format!("查询 IMFMediaEngineEx 接口失败: {e}")))?;
 
-                let _ = media_engine.SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC);
+                // 本地硬盘读取延迟极低，仅预读元数据而不做全量预缓冲，避免在内存里过度囤积后续帧；
+                // 同时不强开 MF_LOW_LATENCY / REAL_TIME_MODE，避免破坏普通 MP4 的 B 帧重排导致花屏或抖动。
+                let _ = media_engine.SetPreload(MF_MEDIA_ENGINE_PRELOAD_METADATA);
                 let _ = media_engine.SetLoop(true);
                 let _ = media_engine.SetAutoPlay(false);
 
@@ -326,7 +352,7 @@ impl WinVideoSession {
                     scale_mode,
                     video_hwnd,
                     placement,
-                    _d3d_device: d3d_device,
+                    d3d_device,
                     _dxgi_manager: dxgi_manager,
                     media_engine,
                     media_engine_ex,
@@ -342,6 +368,78 @@ impl WinVideoSession {
 
     pub fn video_hwnd_raw(&self) -> isize {
         self.video_hwnd.0 as isize
+    }
+
+    /// 采集当前视频会话的真实分辨率、显卡型号与本地/共享显存使用情况。
+    pub fn query_diagnostics(&self) -> VideoDiagnostics {
+        let mut diag = VideoDiagnostics {
+            target_size: (self.placement.width, self.placement.height),
+            ..Default::default()
+        };
+
+        unsafe {
+            let mut vid_w = 0u32;
+            let mut vid_h = 0u32;
+            if self
+                .media_engine
+                .GetNativeVideoSize(Some(&raw mut vid_w), Some(&raw mut vid_h))
+                .is_ok()
+                && vid_w > 0
+                && vid_h > 0
+            {
+                diag.native_size = Some((vid_w, vid_h));
+            }
+
+            if let Ok(dxgi_dev) = self.d3d_device.cast::<IDXGIDevice>()
+                && let Ok(adapter) = dxgi_dev.GetAdapter()
+            {
+                if let Ok(adapter1) = adapter.cast::<IDXGIAdapter1>()
+                    && let Ok(desc) = adapter1.GetDesc1()
+                {
+                    let end = desc
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.Description.len());
+                    let name = String::from_utf16_lossy(&desc.Description[..end])
+                        .trim()
+                        .to_string();
+                    if !name.is_empty() {
+                        diag.gpu_name = Some(name);
+                    }
+                    diag.gpu_dedicated_capacity_bytes = Some(desc.DedicatedVideoMemory as u64);
+                    diag.gpu_shared_capacity_bytes = Some(desc.SharedSystemMemory as u64);
+                }
+
+                if let Ok(adapter3) = adapter.cast::<IDXGIAdapter3>() {
+                    let mut local_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                    if adapter3
+                        .QueryVideoMemoryInfo(
+                            0,
+                            DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                            &raw mut local_info,
+                        )
+                        .is_ok()
+                    {
+                        diag.gpu_local_usage_bytes = Some(local_info.CurrentUsage);
+                    }
+
+                    let mut non_local_info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                    if adapter3
+                        .QueryVideoMemoryInfo(
+                            0,
+                            DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                            &raw mut non_local_info,
+                        )
+                        .is_ok()
+                    {
+                        diag.gpu_non_local_usage_bytes = Some(non_local_info.CurrentUsage);
+                    }
+                }
+            }
+        }
+
+        diag
     }
 
     /// 根据视频真实分辨率与屏幕物理尺寸更新归一化裁剪框、留边或铺满区域。

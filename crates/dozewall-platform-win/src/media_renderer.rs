@@ -10,6 +10,7 @@ use dozewall_core::traits::{
 
 use crate::surface_registry::SharedSurfaceRegistry;
 
+pub use crate::mf_video::VideoDiagnostics;
 #[cfg(target_os = "windows")]
 use crate::mf_video::{RawMfEngineSignal, SharedMfSignalQueue, WinVideoSession};
 #[cfg(target_os = "windows")]
@@ -46,6 +47,23 @@ impl WinMediaRenderer {
             videos: HashMap::new(),
             #[cfg(target_os = "windows")]
             signal_queue: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    /// 查询指定显示器上当前活动视频会话的分辨率与显卡显存诊断快照。
+    pub fn video_diagnostics(&self, display_id: &DisplayId) -> Option<VideoDiagnostics> {
+        #[cfg(target_os = "windows")]
+        {
+            self.videos
+                .get(display_id)
+                .and_then(|slots| slots.active.as_ref())
+                .map(WinVideoSession::query_diagnostics)
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = display_id;
+            None
         }
     }
 

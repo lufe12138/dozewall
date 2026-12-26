@@ -117,6 +117,11 @@ where
         &self.host
     }
 
+    /// 获取底层媒体渲染器只读引用（用于查询硬件解码分辨率、显卡显存等运行诊断信息）。
+    pub fn renderer(&self) -> &R {
+        &self.renderer
+    }
+
     /// 获取底层媒体渲染器可变引用（供平台主循环排空底层引擎队列并生成 `RendererAsyncEvent`）。
     pub fn renderer_mut(&mut self) -> &mut R {
         &mut self.renderer

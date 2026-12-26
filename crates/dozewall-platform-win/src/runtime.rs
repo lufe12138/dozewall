@@ -18,14 +18,22 @@ use windows::Win32::System::Console::SetConsoleCtrlHandler;
 #[cfg(target_os = "windows")]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 #[cfg(target_os = "windows")]
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    PROCESS_MEMORY_COUNTERS_EX2,
+};
+#[cfg(target_os = "windows")]
+use windows::Win32::System::Threading::GetCurrentProcess;
+#[cfg(target_os = "windows")]
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow, MSG,
-    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WNDCLASSW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow,
+    KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetTimer, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE,
+    WM_TIMER, WNDCLASSW,
 };
 #[cfg(target_os = "windows")]
 use windows::core::{BOOL, w};
@@ -38,6 +46,21 @@ const WM_DOZEWALL_DISPLAY_LAYOUT_CHANGED: u32 = WM_APP + 2;
 const WM_DOZEWALL_MEDIA_CALLBACK: u32 = WM_APP + 3;
 #[cfg(target_os = "windows")]
 const WM_DOZEWALL_REQUEST_QUIT: u32 = WM_APP + 4;
+#[cfg(target_os = "windows")]
+const WM_DOZEWALL_DIAGNOSTICS_TICK: u32 = WM_APP + 5;
+#[cfg(target_os = "windows")]
+const DIAGNOSTICS_TIMER_ID: usize = 1;
+
+/// 当前进程的系统物理内存与提交内存快照（字节）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProcessMemorySnapshot {
+    /// 专用工作集（与 Windows 任务管理器“进程”页默认显示的“内存”列口径一致）。
+    pub private_working_set_bytes: Option<u64>,
+    /// 总工作集（含与系统共享的 DLL 只读页）。
+    pub working_set_bytes: u64,
+    /// 专用提交字节（已向操作系统承诺的私有虚拟内存）。
+    pub private_commit_bytes: u64,
+}
 
 #[cfg(target_os = "windows")]
 static WATCHER_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
@@ -53,6 +76,76 @@ pub enum WinDesktopEvent {
     DisplayLayoutChanged,
     /// 后台 Media Foundation 视频引擎投递了新的异步状态通知。
     MediaEngineNotification,
+    /// 一次性稳态诊断采样定时器到期（用于视频起播稳定后输出内存与显存基线）。
+    DiagnosticsTimer,
+}
+
+/// 采集当前后台进程的实时内存占用快照。
+pub fn query_process_memory_snapshot() -> Option<ProcessMemorySnapshot> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let proc_handle = GetCurrentProcess();
+        let mut pmc2 = PROCESS_MEMORY_COUNTERS_EX2 {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+            ..Default::default()
+        };
+        if GetProcessMemoryInfo(
+            proc_handle,
+            (&raw mut pmc2).cast::<PROCESS_MEMORY_COUNTERS>(),
+            pmc2.cb,
+        )
+        .is_ok()
+        {
+            return Some(ProcessMemorySnapshot {
+                private_working_set_bytes: Some(pmc2.PrivateWorkingSetSize as u64),
+                working_set_bytes: pmc2.WorkingSetSize as u64,
+                private_commit_bytes: pmc2.PrivateUsage as u64,
+            });
+        }
+
+        let mut pmc_ex = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        if GetProcessMemoryInfo(
+            proc_handle,
+            (&raw mut pmc_ex).cast::<PROCESS_MEMORY_COUNTERS>(),
+            pmc_ex.cb,
+        )
+        .is_ok()
+        {
+            return Some(ProcessMemorySnapshot {
+                private_working_set_bytes: None,
+                working_set_bytes: pmc_ex.WorkingSetSize as u64,
+                private_commit_bytes: pmc_ex.PrivateUsage as u64,
+            });
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// 预约一次延迟触发的稳态诊断通知（覆盖此前尚未触发的同一定时器，触发一次后自动取消）。
+pub fn schedule_diagnostics_snapshot_ms(delay_ms: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        let raw = WATCHER_HWND_RAW.load(Ordering::SeqCst);
+        if raw != 0 {
+            let hwnd = HWND(raw as *mut c_void);
+            unsafe {
+                let _ = SetTimer(Some(hwnd), DIAGNOSTICS_TIMER_ID, delay_ms, None);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = delay_ms;
+    }
 }
 
 /// 由 Media Foundation 后台线程调用，通过主线程监听窗口句柄可靠投递通知（杜绝进入事件循环前丢消息）。
@@ -178,6 +271,10 @@ where
                     on_desktop_event(WinDesktopEvent::MediaEngineNotification);
                     continue;
                 }
+                WM_DOZEWALL_DIAGNOSTICS_TICK => {
+                    on_desktop_event(WinDesktopEvent::DiagnosticsTimer);
+                    continue;
+                }
                 WM_DOZEWALL_REQUEST_QUIT => {
                     PostQuitMessage(0);
                     continue;
@@ -273,6 +370,19 @@ unsafe extern "system" fn watcher_wnd_proc(
             let _ = PostMessageW(
                 Some(hwnd),
                 WM_DOZEWALL_DISPLAY_LAYOUT_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_TIMER && wparam.0 == DIAGNOSTICS_TIMER_ID {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), DIAGNOSTICS_TIMER_ID);
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_DOZEWALL_DIAGNOSTICS_TICK,
                 WPARAM(0),
                 LPARAM(0),
             );

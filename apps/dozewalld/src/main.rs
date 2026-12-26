@@ -10,7 +10,14 @@ use dozewall_core::model::{DisplayId, PowerPolicy, ScaleMode, WallpaperAsset, Wa
 use dozewall_core::traits::RendererEventKind;
 use dozewall_platform_win::create_windows_backend;
 use dozewall_platform_win::desktop_host::WinDesktopInjectionMode;
-use dozewall_platform_win::runtime::{WinDesktopEvent, WinProcessGuard, run_event_loop};
+use dozewall_platform_win::runtime::{
+    WinDesktopEvent, WinProcessGuard, query_process_memory_snapshot, run_event_loop,
+    schedule_diagnostics_snapshot_ms,
+};
+
+fn bytes_to_mib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForcedMediaType {
@@ -262,6 +269,7 @@ fn main() -> ExitCode {
         );
     }
 
+    let mut ready_video_displays: Vec<DisplayId> = Vec::new();
     let loop_res = run_event_loop(|event| match event {
         WinDesktopEvent::ShellRestarted => {
             if let Err(err) = coordinator.on_shell_restarted() {
@@ -282,6 +290,10 @@ fn main() -> ExitCode {
                             "硬件视频壁纸已就绪并开始循环播放 [屏幕: {}]（按 Ctrl + C 可卸载恢复原桌面）",
                             ev.display_id
                         );
+                        if !ready_video_displays.contains(&ev.display_id) {
+                            ready_video_displays.push(ev.display_id.clone());
+                        }
+                        schedule_diagnostics_snapshot_ms(3000);
                     }
                     RendererEventKind::Failed { reason } => {
                         eprintln!("硬件视频壁纸加载或播放失败 [屏幕: {}]: {reason}", ev.display_id);
@@ -289,6 +301,56 @@ fn main() -> ExitCode {
                 }
                 coordinator.handle_renderer_event(ev);
             }
+        }
+        WinDesktopEvent::DiagnosticsTimer => {
+            println!("\n--- 运行稳态诊断报告（起播 3 秒后实测）---");
+            if let Some(mem) = query_process_memory_snapshot() {
+                let pws = mem
+                    .private_working_set_bytes
+                    .map(|b| format!("{:.1} MiB", bytes_to_mib(b)))
+                    .unwrap_or_else(|| "不支持(旧版系统)".to_string());
+                println!(
+                    "进程系统内存: 专用工作集(任务管理器口径) = {pws} | 总工作集 = {:.1} MiB | 专用提交 = {:.1} MiB",
+                    bytes_to_mib(mem.working_set_bytes),
+                    bytes_to_mib(mem.private_commit_bytes)
+                );
+            }
+            for id in &ready_video_displays {
+                if let Some(diag) = coordinator.renderer().video_diagnostics(id) {
+                    let res_str = diag
+                        .native_size
+                        .map(|(w, h)| format!("{w}x{h}"))
+                        .unwrap_or_else(|| "未知".to_string());
+                    let gpu_name = diag.gpu_name.as_deref().unwrap_or("未知显卡");
+                    let ded_cap = diag
+                        .gpu_dedicated_capacity_bytes
+                        .map(|b| format!("{:.0} MiB", bytes_to_mib(b)))
+                        .unwrap_or_else(|| "未知".to_string());
+                    let shared_cap = diag
+                        .gpu_shared_capacity_bytes
+                        .map(|b| format!("{:.0} MiB", bytes_to_mib(b)))
+                        .unwrap_or_else(|| "未知".to_string());
+                    let local_used = diag
+                        .gpu_local_usage_bytes
+                        .map(|b| format!("{:.1} MiB", bytes_to_mib(b)))
+                        .unwrap_or_else(|| "未知".to_string());
+                    let non_local_used = diag
+                        .gpu_non_local_usage_bytes
+                        .map(|b| format!("{:.1} MiB", bytes_to_mib(b)))
+                        .unwrap_or_else(|| "未知".to_string());
+                    println!(
+                        "视频与屏幕: 视频原生分辨率 = {res_str} -> 目标屏幕 = {}x{}",
+                        diag.target_size.0, diag.target_size.1
+                    );
+                    println!(
+                        "硬件解码显卡: {gpu_name}（物理专用显存总量: {ded_cap}，共享显存上限: {shared_cap}）"
+                    );
+                    println!(
+                        "进程显卡显存: 专用显存已用 = {local_used} | 系统共享显存已用 = {non_local_used}"
+                    );
+                }
+            }
+            println!("------------------------------------------\n");
         }
     });
 
