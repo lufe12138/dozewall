@@ -113,6 +113,11 @@ impl WinMediaRenderer {
                                 request_id: item.request_id,
                                 kind: RendererEventKind::Ready,
                             });
+                        } else if let Some(active) = &mut slots.active
+                            && active.request_id == item.request_id
+                        {
+                            // 已在 active 播放时后续到达的 LOADEDDATA / CANPLAY 信号顺带同步一次视口裁剪框
+                            active.sync_video_viewport(placement);
                         }
                     }
                     RawMfEngineSignal::Ended => {

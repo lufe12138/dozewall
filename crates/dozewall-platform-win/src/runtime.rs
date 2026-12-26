@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 #[cfg(target_os = "windows")]
-use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup};
+use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 #[cfg(target_os = "windows")]
@@ -91,7 +91,7 @@ impl WinProcessGuard {
                 )));
             }
 
-            if let Err(err) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+            if let Err(err) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
                 CoUninitialize();
                 return Err(PlatformError::new(format!(
                     "初始化 Windows Media Foundation 硬件媒体子系统失败: {err}"

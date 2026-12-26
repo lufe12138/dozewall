@@ -94,15 +94,16 @@ struct MediaEngineCallback {
 impl IMFMediaEngineNotify_Impl for MediaEngineCallback_Impl {
     fn EventNotify(&self, event: u32, param1: usize, param2: u32) -> windows::core::Result<()> {
         let mapped = match event {
+            // 元数据加载完成时视频流与原生分辨率已解析成功：若仍在 pending 槽位则立即上台并起播；
+            // 后续到达的 FORMATCHANGE / LOADEDDATA / CANPLAY 会由 media_renderer 幂等同步视口裁剪。
             x if x == MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA.0 as u32
-                || x == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 as u32 =>
-            {
-                Some(RawMfEngineSignal::ViewportReady)
-            }
-            x if x == MF_MEDIA_ENGINE_EVENT_LOADEDDATA.0 as u32
+                || x == MF_MEDIA_ENGINE_EVENT_LOADEDDATA.0 as u32
                 || x == MF_MEDIA_ENGINE_EVENT_CANPLAY.0 as u32 =>
             {
                 Some(RawMfEngineSignal::CanPlay)
+            }
+            x if x == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 as u32 => {
+                Some(RawMfEngineSignal::ViewportReady)
             }
             x if x == MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32 => Some(RawMfEngineSignal::Ended),
             x if x == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 => Some(RawMfEngineSignal::Error {
@@ -127,16 +128,16 @@ impl IMFMediaEngineNotify_Impl for MediaEngineCallback_Impl {
     }
 }
 
-/// 根据文件扩展名推断对应的 MIME Content-Type 与规范化伪 URL，确保 Media Foundation Source Resolver 可靠识别字节流容器。
+/// 根据文件扩展名推断对应的 MIME Content-Type，帮助 Media Foundation Source Resolver 识别字节流容器。
 #[cfg(target_os = "windows")]
-fn infer_video_mime_and_hint_url(path: &Path) -> (&'static str, String) {
+fn infer_video_mime_type(path: &Path) -> &'static str {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_else(|| "mp4".to_string());
 
-    let mime = match ext.as_str() {
+    match ext.as_str() {
         "mp4" | "m4v" => "video/mp4",
         "webm" => "video/webm",
         "mkv" => "video/x-matroska",
@@ -144,9 +145,7 @@ fn infer_video_mime_and_hint_url(path: &Path) -> (&'static str, String) {
         "avi" => "video/x-msvideo",
         "wmv" => "video/x-ms-wmv",
         _ => "video/mp4",
-    };
-
-    (mime, format!("file:///dozewall_media.{ext}"))
+    }
 }
 
 /// 单块显示器的独立硬件解码视频会话（`D3D11 Video Device` + `DXGI Manager` + `IMFMediaEngineEx` `PLAYBACK_HWND`）。
@@ -204,7 +203,7 @@ impl WinVideoSession {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let (mime_type, pseudo_url) = infer_video_mime_and_hint_url(path);
+        let mime_type = infer_video_mime_type(path);
 
         unsafe {
             // 1. 打开本地文件字节流（兼容任意中文、空格、#、% 特殊字符路径），并注入 MIME 类型提示
@@ -314,14 +313,13 @@ impl WinVideoSession {
                     let _ = media_engine.SetVolume(clamped);
                 }
 
-                // 6. 绑定字节流与规范 file:/// 提示 URL，并显式调用 Load() 正式启动异步解析与解码流水线！
-                let url_bstr = BSTR::from(pseudo_url.as_str());
+                // 6. 将已打开的本地字节流连同真实 UTF-16 文件路径交给 SetSourceFromByteStream：
+                // 注意：SetSourceFromByteStream 内部会自动调用 BeginCreateObjectFromByteStream 启动异步加载，
+                // 严禁在后面再调用 Load()（否则 Load() 会丢弃字节流并按 URL 重新查找文件导致 0x80070002）。
+                let real_path_bstr = BSTR::from_wide(&wide_path[..wide_path.len() - 1]);
                 media_engine_ex
-                    .SetSourceFromByteStream(&byte_stream, &url_bstr)
+                    .SetSourceFromByteStream(&byte_stream, &real_path_bstr)
                     .map_err(|e| PlatformError::new(format!("提交视频字节流至硬件引擎失败: {e}")))?;
-                media_engine
-                    .Load()
-                    .map_err(|e| PlatformError::new(format!("启动 MediaEngine 媒体加载失败: {e}")))?;
 
                 Ok(Self {
                     request_id,
