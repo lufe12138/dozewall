@@ -92,6 +92,7 @@ impl DesktopLayerHost for WinDesktopLayerHost {
                     client_y: 0,
                     width: 0,
                     height: 0,
+                    needs_layered_child: false,
                 },
                 DisplayBounds {
                     x: 0,
@@ -679,6 +680,7 @@ fn ensure_display_canvas_mounted(
             client_y: top_left.y,
             width: display.bounds.width,
             height: display.bounds.height,
+            needs_layered_child: target.needs_layered_child,
         };
 
         let existing = surfaces.window_handles_raw(&display.id);

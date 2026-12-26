@@ -22,7 +22,7 @@ use crate::runtime::notify_main_loop_media_event;
 use crate::surface_registry::HostMountPlacement;
 
 #[cfg(target_os = "windows")]
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 #[cfg(target_os = "windows")]
@@ -31,20 +31,14 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Multithread,
 };
 #[cfg(target_os = "windows")]
-use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
-};
-#[cfg(target_os = "windows")]
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-#[cfg(target_os = "windows")]
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MFMediaEngineClassFactory, IMFMediaEngine, IMFMediaEngineClassFactory,
+    CLSID_MFMediaEngineClassFactory, IMFAttributes, IMFMediaEngine, IMFMediaEngineClassFactory,
     IMFMediaEngineEx, IMFMediaEngineNotify, IMFMediaEngineNotify_Impl, IMFDXGIDeviceManager,
-    MF_ACCESSMODE_READ, MF_FILEFLAGS_NONE, MF_MEDIA_ENGINE_CALLBACK, MF_MEDIA_ENGINE_CREATEFLAGS,
-    MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT_CANPLAY, MF_MEDIA_ENGINE_EVENT_ENDED,
-    MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_FORMATCHANGE,
-    MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, MF_MEDIA_ENGINE_FORCEMUTE,
-    MF_MEDIA_ENGINE_PLAYBACK_VISUAL, MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC,
+    MF_ACCESSMODE_READ, MF_BYTESTREAM_CONTENT_TYPE, MF_FILEFLAGS_NONE, MF_MEDIA_ENGINE_CALLBACK,
+    MF_MEDIA_ENGINE_CREATEFLAGS, MF_MEDIA_ENGINE_DXGI_MANAGER, MF_MEDIA_ENGINE_EVENT_CANPLAY,
+    MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR, MF_MEDIA_ENGINE_EVENT_FORMATCHANGE,
+    MF_MEDIA_ENGINE_EVENT_LOADEDDATA, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA,
+    MF_MEDIA_ENGINE_FORCEMUTE, MF_MEDIA_ENGINE_PLAYBACK_HWND, MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC,
     MF_OPENMODE_FAIL_IF_NOT_EXIST, MFARGB, MFCreateAttributes, MFCreateDXGIDeviceManager,
     MFCreateFile, MFVideoNormalizedRect,
 };
@@ -54,13 +48,13 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindow, RegisterClassW, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SetWindowPos, WM_ERASEBKGND, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindow, LWA_ALPHA,
+    RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos,
+    WM_ERASEBKGND, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
 #[cfg(target_os = "windows")]
-use windows::core::{BSTR, Interface, PCWSTR, implement, w};
+use windows::core::{BSTR, HSTRING, Interface, PCWSTR, implement, w};
 
 /// 后台 Media Foundation 工作线程向主事件循环线程投递的原始内部通知。
 #[cfg(target_os = "windows")]
@@ -105,7 +99,11 @@ impl IMFMediaEngineNotify_Impl for MediaEngineCallback_Impl {
             {
                 Some(RawMfEngineSignal::ViewportReady)
             }
-            x if x == MF_MEDIA_ENGINE_EVENT_CANPLAY.0 as u32 => Some(RawMfEngineSignal::CanPlay),
+            x if x == MF_MEDIA_ENGINE_EVENT_LOADEDDATA.0 as u32
+                || x == MF_MEDIA_ENGINE_EVENT_CANPLAY.0 as u32 =>
+            {
+                Some(RawMfEngineSignal::CanPlay)
+            }
             x if x == MF_MEDIA_ENGINE_EVENT_ENDED.0 as u32 => Some(RawMfEngineSignal::Ended),
             x if x == MF_MEDIA_ENGINE_EVENT_ERROR.0 as u32 => Some(RawMfEngineSignal::Error {
                 code: param1 as u32,
@@ -129,10 +127,32 @@ impl IMFMediaEngineNotify_Impl for MediaEngineCallback_Impl {
     }
 }
 
-/// 单块显示器的独立硬件解码视频会话（`D3D11 Video Device` + `DirectComposition` + `IMFMediaEngineEx`）。
+/// 根据文件扩展名推断对应的 MIME Content-Type 与规范化伪 URL，确保 Media Foundation Source Resolver 可靠识别字节流容器。
+#[cfg(target_os = "windows")]
+fn infer_video_mime_and_hint_url(path: &Path) -> (&'static str, String) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "mp4".to_string());
+
+    let mime = match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "wmv" => "video/x-ms-wmv",
+        _ => "video/mp4",
+    };
+
+    (mime, format!("file:///dozewall_media.{ext}"))
+}
+
+/// 单块显示器的独立硬件解码视频会话（`D3D11 Video Device` + `DXGI Manager` + `IMFMediaEngineEx` `PLAYBACK_HWND`）。
 ///
-/// 采用 `WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP` 无重定向子窗口，省去 GDI 重定向表面内存，
-/// 且在离开作用域（`Drop`）时必定调用 `Shutdown()` 彻底归还显卡解码缓冲与显存。
+/// 采用与静态壁纸完全一致且已在真机验证可见的 24H2 分层子窗口 / 传统 WorkerW 子窗口模式，
+/// 由 MediaEngine 内部创建并管理硬件加速 D3D11 交换链直接向该窗口呈现帧，彻底避免 DirectComposition Target 与 24H2 `WS_EX_LAYERED` 互斥隐形问题。
 #[cfg(target_os = "windows")]
 pub struct WinVideoSession {
     pub request_id: u64,
@@ -141,9 +161,6 @@ pub struct WinVideoSession {
     placement: HostMountPlacement,
     _d3d_device: ID3D11Device,
     _dxgi_manager: IMFDXGIDeviceManager,
-    dcomp_device: IDCompositionDevice,
-    dcomp_target: IDCompositionTarget,
-    dcomp_visual: IDCompositionVisual,
     media_engine: IMFMediaEngine,
     media_engine_ex: IMFMediaEngineEx,
 }
@@ -160,9 +177,7 @@ impl std::fmt::Debug for WinVideoSession {
 
 #[cfg(target_os = "windows")]
 impl WinVideoSession {
-    /// 创建异步硬件视频播放会话并提交本地视频文件流。
-    ///
-    /// 新建的视频子窗口初始保持隐藏，直到收到 `CanPlay` 首帧就绪事件才上台显示，杜绝换片黑屏闪烁。
+    /// 创建异步硬件视频播放会话，写入字节流 MIME 属性并显式调用 `Load()` 启动硬件解码流水线。
     pub fn start_async(
         display_id: DisplayId,
         request_id: u64,
@@ -182,16 +197,17 @@ impl WinVideoSession {
             return Err(PlatformError::new("目标显示器尺寸无效（宽高为 0）"));
         }
 
-        ensure_dcomp_window_class_registered()?;
+        ensure_video_window_class_registered()?;
 
         let wide_path: Vec<u16> = path
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        let (mime_type, pseudo_url) = infer_video_mime_and_hint_url(path);
 
         unsafe {
-            // 1. 先用 MFCreateFile 打开本地文件字节流（原生兼容中文、空格、#、% 等任意特殊路径字符）
+            // 1. 打开本地文件字节流（兼容任意中文、空格、#、% 特殊字符路径），并注入 MIME 类型提示
             let byte_stream = MFCreateFile(
                 MF_ACCESSMODE_READ,
                 MF_OPENMODE_FAIL_IF_NOT_EXIST,
@@ -202,10 +218,14 @@ impl WinVideoSession {
                 PlatformError::new(format!("打开视频文件流失败 ({}): {e}", path.display()))
             })?;
 
-            // 2. 创建初始隐藏的无重定向 DirectComposition 子窗口（零 GDI 位图开销，不与 SetLayeredWindowAttributes 冲突）
-            let video_hwnd = create_hidden_dcomp_child_window(&placement)?;
+            if let Ok(stream_attrs) = byte_stream.cast::<IMFAttributes>() {
+                let mime_hstr = HSTRING::from(mime_type);
+                let _ = stream_attrs.SetString(&MF_BYTESTREAM_CONTENT_TYPE, &mime_hstr);
+            }
 
-            // 以下任一步骤若初始化失败，确保立即销毁刚创建的 video_hwnd
+            // 2. 创建初始隐藏的视频承载子窗口（24H2 模式下启用已验证可见的 WS_EX_LAYERED + LWA_ALPHA=255）
+            let video_hwnd = create_hidden_video_child_window(&placement)?;
+
             let init_res = (|| -> Result<Self, PlatformError> {
                 // 3. 创建开启硬件视频加速与多线程保护的 Direct3D 11 设备
                 let mut d3d_device: Option<ID3D11Device> = None;
@@ -225,13 +245,12 @@ impl WinVideoSession {
                 let d3d_device = d3d_device
                     .ok_or_else(|| PlatformError::new("D3D11CreateDevice 返回了空设备句柄"))?;
 
-                // 微软官方强制要求：MediaEngine 后台解码线程并发访问 D3D11 设备，必须开启多线程保护
                 let multithread: ID3D11Multithread = d3d_device
                     .cast()
                     .map_err(|e| PlatformError::new(format!("查询 ID3D11Multithread 失败: {e}")))?;
                 let _ = multithread.SetMultithreadProtected(true);
 
-                // 4. 绑定 DXGI 设备管理器以启用零拷贝硬件纹理输出
+                // 4. 绑定 DXGI 设备管理器以启用显卡硬件解码与零拷贝输出
                 let mut reset_token = 0u32;
                 let mut dxgi_manager: Option<IMFDXGIDeviceManager> = None;
                 MFCreateDXGIDeviceManager(&raw mut reset_token, &raw mut dxgi_manager)
@@ -242,28 +261,9 @@ impl WinVideoSession {
                     .ResetDevice(&d3d_device, reset_token)
                     .map_err(|e| PlatformError::new(format!("绑定 D3D11 设备到 DXGI 管理器失败: {e}")))?;
 
-                // 5. 建立 DirectComposition 硬件合成目标与根视觉节点
-                let dxgi_device: IDXGIDevice = d3d_device
-                    .cast()
-                    .map_err(|e| PlatformError::new(format!("转换 IDXGIDevice 失败: {e}")))?;
-                let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)
-                    .map_err(|e| PlatformError::new(format!("创建 DirectComposition 设备失败: {e}")))?;
-                let dcomp_target = dcomp_device
-                    .CreateTargetForHwnd(video_hwnd, true)
-                    .map_err(|e| PlatformError::new(format!("绑定 DirectComposition 到窗口失败: {e}")))?;
-                let dcomp_visual = dcomp_device
-                    .CreateVisual()
-                    .map_err(|e| PlatformError::new(format!("创建 DirectComposition 视觉节点失败: {e}")))?;
-                dcomp_target
-                    .SetRoot(&dcomp_visual)
-                    .map_err(|e| PlatformError::new(format!("设置合成视觉根节点失败: {e}")))?;
-                dcomp_device
-                    .Commit()
-                    .map_err(|e| PlatformError::new(format!("提交 DirectComposition 初始树失败: {e}")))?;
-
-                // 6. 配置并创建 IMFMediaEngine 实例
+                // 5. 配置并实例化 IMFMediaEngine（直接绑定 PLAYBACK_HWND 硬件交换链渲染模式）
                 let mut attrs = None;
-                MFCreateAttributes(&raw mut attrs, 4)
+                MFCreateAttributes(&raw mut attrs, 3)
                     .map_err(|e| PlatformError::new(format!("创建 MediaEngine 属性集失败: {e}")))?;
                 let attrs = attrs.ok_or_else(|| PlatformError::new("MFCreateAttributes 返回空指针"))?;
 
@@ -281,15 +281,13 @@ impl WinVideoSession {
                     .SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &dxgi_manager)
                     .map_err(|e| PlatformError::new(format!("设置 DXGI 硬件加速属性失败: {e}")))?;
                 attrs
-                    .SetUnknown(&MF_MEDIA_ENGINE_PLAYBACK_VISUAL, &dcomp_visual)
-                    .map_err(|e| PlatformError::new(format!("绑定播放视觉节点属性失败: {e}")))?;
+                    .SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, video_hwnd.0 as usize as u64)
+                    .map_err(|e| PlatformError::new(format!("绑定播放窗口句柄属性失败: {e}")))?;
 
                 let factory: IMFMediaEngineClassFactory =
                     CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)
                         .map_err(|e| PlatformError::new(format!("创建 MediaEngine 工厂失败: {e}")))?;
 
-                // 静音模式下直接在创建标志中启用 MF_MEDIA_ENGINE_FORCEMUTE，
-                // 彻底省去音频解码器线程与系统音量合成器会话占用
                 let create_flags = if volume_percent == 0 {
                     MF_MEDIA_ENGINE_FORCEMUTE.0 as u32
                 } else {
@@ -316,30 +314,14 @@ impl WinVideoSession {
                     let _ = media_engine.SetVolume(clamped);
                 }
 
-                // 预先将默认输出画布尺寸设为目标屏幕分辨率（避免回退到 640x480 默认表面）
-                let initial_dst = RECT {
-                    left: 0,
-                    top: 0,
-                    right: placement.width as i32,
-                    bottom: placement.height as i32,
-                };
-                let black_border = MFARGB {
-                    rgbBlue: 0,
-                    rgbGreen: 0,
-                    rgbRed: 0,
-                    rgbAlpha: 255,
-                };
-                let _ = media_engine_ex.UpdateVideoStream(
-                    None,
-                    Some(&raw const initial_dst),
-                    Some(&raw const black_border),
-                );
-
-                // 传入文件路径作为扩展名格式提示，通过已打开的 IMFByteStream 启动异步硬件流式加载
-                let url_hint = BSTR::from_wide(&wide_path[..wide_path.len() - 1]);
+                // 6. 绑定字节流与规范 file:/// 提示 URL，并显式调用 Load() 正式启动异步解析与解码流水线！
+                let url_bstr = BSTR::from(pseudo_url.as_str());
                 media_engine_ex
-                    .SetSourceFromByteStream(&byte_stream, &url_hint)
+                    .SetSourceFromByteStream(&byte_stream, &url_bstr)
                     .map_err(|e| PlatformError::new(format!("提交视频字节流至硬件引擎失败: {e}")))?;
+                media_engine
+                    .Load()
+                    .map_err(|e| PlatformError::new(format!("启动 MediaEngine 媒体加载失败: {e}")))?;
 
                 Ok(Self {
                     request_id,
@@ -348,9 +330,6 @@ impl WinVideoSession {
                     placement,
                     _d3d_device: d3d_device,
                     _dxgi_manager: dxgi_manager,
-                    dcomp_device,
-                    dcomp_target,
-                    dcomp_visual,
                     media_engine,
                     media_engine_ex,
                 })
@@ -367,7 +346,7 @@ impl WinVideoSession {
         self.video_hwnd.0 as isize
     }
 
-    /// 根据视频真实分辨率与屏幕物理尺寸更新归一化裁剪框、留边或缩放矩阵（避免变形或 640x480 锁定）。
+    /// 根据视频真实分辨率与屏幕物理尺寸更新归一化裁剪框、留边或铺满区域。
     pub fn sync_video_viewport(&mut self, placement: HostMountPlacement) {
         self.placement = placement;
         let dst_w = placement.width;
@@ -392,26 +371,24 @@ impl WinVideoSession {
                 rgbRed: 0,
                 rgbAlpha: 255,
             };
+            let full_dst = RECT {
+                left: 0,
+                top: 0,
+                right: dst_w as i32,
+                bottom: dst_h as i32,
+            };
 
             if !has_size {
-                let dst_rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: dst_w as i32,
-                    bottom: dst_h as i32,
-                };
                 let _ = self.media_engine_ex.UpdateVideoStream(
                     None,
-                    Some(&raw const dst_rect),
+                    Some(&raw const full_dst),
                     Some(&raw const black_border),
                 );
-                let _ = self.dcomp_device.Commit();
                 return;
             }
 
             match self.scale_mode {
                 ScaleMode::Fill => {
-                    let _ = self.dcomp_visual.SetTransform(None);
                     if let Some(p) =
                         compute_image_placement(vid_w, vid_h, dst_w, dst_h, ScaleMode::Fill)
                     {
@@ -423,73 +400,45 @@ impl WinVideoSession {
                             right: ((p.crop_x + p.copy_width) as f32 / sw).clamp(0.0, 1.0),
                             bottom: ((p.crop_y + p.copy_height) as f32 / sh).clamp(0.0, 1.0),
                         };
-                        let dst_rect = RECT {
-                            left: 0,
-                            top: 0,
-                            right: dst_w as i32,
-                            bottom: dst_h as i32,
-                        };
                         let _ = self.media_engine_ex.UpdateVideoStream(
                             Some(&raw const src_norm),
-                            Some(&raw const dst_rect),
+                            Some(&raw const full_dst),
                             Some(&raw const black_border),
                         );
                     }
                 }
-                ScaleMode::Fit => {
-                    let _ = self.dcomp_visual.SetTransform(None);
+                ScaleMode::Fit | ScaleMode::Stretch => {
                     let full_src = MFVideoNormalizedRect {
                         left: 0.0,
                         top: 0.0,
                         right: 1.0,
                         bottom: 1.0,
                     };
-                    let dst_rect = RECT {
-                        left: 0,
-                        top: 0,
-                        right: dst_w as i32,
-                        bottom: dst_h as i32,
+                    let target_dst = if self.scale_mode == ScaleMode::Fit
+                        && let Some(p) =
+                            compute_image_placement(vid_w, vid_h, dst_w, dst_h, ScaleMode::Fit)
+                    {
+                        RECT {
+                            left: p.dst_x as i32,
+                            top: p.dst_y as i32,
+                            right: (p.dst_x + p.copy_width) as i32,
+                            bottom: (p.dst_y + p.copy_height) as i32,
+                        }
+                    } else {
+                        full_dst
                     };
                     let _ = self.media_engine_ex.UpdateVideoStream(
                         Some(&raw const full_src),
-                        Some(&raw const dst_rect),
+                        Some(&raw const target_dst),
                         Some(&raw const black_border),
                     );
-                }
-                ScaleMode::Stretch => {
-                    // MediaEngine 内部默认保持长宽比，Stretch 模式按原始尺寸输出并用 DirectComposition 硬件矩阵非等比拉伸铺满
-                    let full_src = MFVideoNormalizedRect {
-                        left: 0.0,
-                        top: 0.0,
-                        right: 1.0,
-                        bottom: 1.0,
-                    };
-                    let native_rect = RECT {
-                        left: 0,
-                        top: 0,
-                        right: vid_w as i32,
-                        bottom: vid_h as i32,
-                    };
-                    let _ = self.media_engine_ex.UpdateVideoStream(
-                        Some(&raw const full_src),
-                        Some(&raw const native_rect),
-                        Some(&raw const black_border),
-                    );
-                    if let Ok(scale_tx) = self.dcomp_device.CreateScaleTransform() {
-                        let _ = scale_tx.SetScaleX2(dst_w as f32 / vid_w as f32);
-                        let _ = scale_tx.SetScaleY2(dst_h as f32 / vid_h as f32);
-                        let _ = self.dcomp_visual.SetTransform(&scale_tx);
-                    }
                 }
             }
-
-            let _ = self.dcomp_device.Commit();
         }
     }
 
     /// 在首帧就绪后将视频子窗口定位到桌面图标正下方并显示上台。
     pub fn present_window(&mut self, placement: HostMountPlacement) -> Result<(), PlatformError> {
-        self.sync_video_viewport(placement);
         unsafe {
             let insert_after = HWND(placement.insert_after_hwnd_raw as *mut c_void);
             SetWindowPos(
@@ -501,15 +450,20 @@ impl WinVideoSession {
                 placement.height as i32,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
-            .map_err(|e| PlatformError::new(format!("显示硬件视频承载窗口失败: {e}")))
+            .map_err(|e| PlatformError::new(format!("显示硬件视频承载窗口失败: {e}")))?;
         }
+        self.sync_video_viewport(placement);
+        Ok(())
     }
 
-    pub fn play(&self) -> Result<(), PlatformError> {
+    pub fn play(&mut self) -> Result<(), PlatformError> {
         unsafe {
             self.media_engine
                 .Play()
-                .map_err(|e| PlatformError::new(format!("启动硬件视频播放失败: {e}")))
+                .map_err(|e| PlatformError::new(format!("启动硬件视频播放失败: {e}")))?;
+            let p = self.placement;
+            self.sync_video_viewport(p);
+            Ok(())
         }
     }
 
@@ -521,7 +475,6 @@ impl WinVideoSession {
         }
     }
 
-    /// 循环播放兜底：若某些编码容器到达末尾未自动重绕，手动归零重播。
     pub fn restart_if_ended(&self) {
         unsafe {
             if self.media_engine.IsEnded().as_bool() {
@@ -536,13 +489,8 @@ impl WinVideoSession {
 impl Drop for WinVideoSession {
     fn drop(&mut self) {
         unsafe {
-            // 1. 立即关闭 MediaEngine 解码流水线并释放内部交换链与 GPU 纹理解码池
             let _ = self.media_engine.Pause();
             let _ = self.media_engine.Shutdown();
-            // 2. 断开 DirectComposition 视觉树引用并提交，确保显存立即归还 DWM
-            let _ = self.dcomp_target.SetRoot(None);
-            let _ = self.dcomp_device.Commit();
-            // 3. 销毁视频承载子窗口
             if IsWindow(Some(self.video_hwnd)).as_bool() {
                 let _ = DestroyWindow(self.video_hwnd);
             }
@@ -551,23 +499,24 @@ impl Drop for WinVideoSession {
 }
 
 #[cfg(target_os = "windows")]
-fn ensure_dcomp_window_class_registered() -> Result<(), PlatformError> {
-    static REGISTER_DCOMP_ONCE: Once = Once::new();
+fn ensure_video_window_class_registered() -> Result<(), PlatformError> {
+    static REGISTER_VIDEO_ONCE: Once = Once::new();
     let mut reg_err: Option<String> = None;
 
-    REGISTER_DCOMP_ONCE.call_once(|| unsafe {
+    REGISTER_VIDEO_ONCE.call_once(|| unsafe {
         let Ok(hinstance) = GetModuleHandleW(None) else {
             reg_err = Some("获取模块实例句柄失败".to_string());
             return;
         };
         let wc = WNDCLASSW {
-            lpfnWndProc: Some(dcomp_canvas_wnd_proc),
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(video_canvas_wnd_proc),
             hInstance: hinstance.into(),
-            lpszClassName: w!("DozeWallDCompVideoCanvas"),
+            lpszClassName: w!("DozeWallVideoCanvas"),
             ..Default::default()
         };
         if RegisterClassW(&wc) == 0 {
-            reg_err = Some("注册视频硬件合成窗口类 DozeWallDCompVideoCanvas 失败".to_string());
+            reg_err = Some("注册视频渲染窗口类 DozeWallVideoCanvas 失败".to_string());
         }
     });
 
@@ -578,7 +527,7 @@ fn ensure_dcomp_window_class_registered() -> Result<(), PlatformError> {
 }
 
 #[cfg(target_os = "windows")]
-fn create_hidden_dcomp_child_window(placement: &HostMountPlacement) -> Result<HWND, PlatformError> {
+fn create_hidden_video_child_window(placement: &HostMountPlacement) -> Result<HWND, PlatformError> {
     unsafe {
         let parent_hwnd = HWND(placement.parent_hwnd_raw as *mut c_void);
         if parent_hwnd.is_invalid() || !IsWindow(Some(parent_hwnd)).as_bool() {
@@ -588,19 +537,15 @@ fn create_hidden_dcomp_child_window(placement: &HostMountPlacement) -> Result<HW
         let hinstance = GetModuleHandleW(None)
             .map_err(|e| PlatformError::new(format!("获取模块句柄失败: {e}")))?;
 
-        // Chromium / DirectComposition 标准子窗口配方：
-        // WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP 省去 GDI 重定向表面内存且不调用 SetLayeredWindowAttributes；
-        // WS_EX_TRANSPARENT | WS_EX_NOACTIVATE 确保鼠标点击与焦点 100% 透传给桌面图标层。
-        let ex_style = WS_EX_LAYERED
-            | WS_EX_NOREDIRECTIONBITMAP
-            | WS_EX_TRANSPARENT
-            | WS_EX_NOACTIVATE
-            | WS_EX_TOOLWINDOW;
+        let mut ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        if placement.needs_layered_child {
+            ex_style |= WS_EX_LAYERED;
+        }
 
-        // 注意初始不加 WS_VISIBLE，待首帧解码就绪（CanPlay）后再显示上台
-        CreateWindowExW(
+        // 初始保持隐藏（无 WS_VISIBLE），待首帧解码就绪后再上台显示
+        let created = CreateWindowExW(
             ex_style,
-            w!("DozeWallDCompVideoCanvas"),
+            w!("DozeWallVideoCanvas"),
             w!("DozeWallVideo"),
             WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
             placement.client_x,
@@ -612,12 +557,21 @@ fn create_hidden_dcomp_child_window(placement: &HostMountPlacement) -> Result<HW
             Some(hinstance.into()),
             None,
         )
-        .map_err(|e| PlatformError::new(format!("创建 DirectComposition 视频子窗口失败: {e}")))
+        .map_err(|e| PlatformError::new(format!("创建视频承载子窗口失败: {e}")))?;
+
+        if placement.needs_layered_child {
+            SetLayeredWindowAttributes(created, COLORREF(0), 255, LWA_ALPHA).map_err(|e| {
+                let _ = DestroyWindow(created);
+                PlatformError::new(format!("配置 24H2 视频分层子窗口不透明度失败: {e}"))
+            })?;
+        }
+
+        Ok(created)
     }
 }
 
 #[cfg(target_os = "windows")]
-unsafe extern "system" fn dcomp_canvas_wnd_proc(
+unsafe extern "system" fn video_canvas_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,

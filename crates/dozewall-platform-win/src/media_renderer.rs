@@ -246,7 +246,8 @@ impl WallpaperRenderer for WinMediaRenderer {
         {
             match state {
                 RenderState::Playing => {
-                    if let Some(active) = self.videos.get(display_id).and_then(|s| s.active.as_ref())
+                    if let Some(active) =
+                        self.videos.get_mut(display_id).and_then(|s| s.active.as_mut())
                     {
                         active.play()?;
                     }

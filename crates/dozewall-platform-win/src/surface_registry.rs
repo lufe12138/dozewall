@@ -42,6 +42,7 @@ pub struct HostMountPlacement {
     pub client_y: i32,
     pub width: u32,
     pub height: u32,
+    pub needs_layered_child: bool,
 }
 
 /// 单块显示器的底层承载窗口、挂载锚点与当前静态位图记录。
