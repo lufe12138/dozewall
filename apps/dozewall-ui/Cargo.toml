@@ -1,0 +1,9 @@
+[package]
+name = "dozewall-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+dozewall-core = { path = "../../crates/dozewall-core" }

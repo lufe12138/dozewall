@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dozewall-core",
+    "crates/dozewall-platform-win",
+    "apps/dozewalld",
+    "apps/dozewall-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.88"
+
+# 针对“轻量、低占用、小体积”定制的正式版编译策略
+[profile.release]
+opt-level = "s"       # 在保证性能的前提下优先压缩二进制体积
+lto = "thin"          # 跨模块链接优化，剔除未使用的死代码
+codegen-units = 1     # 提高优化充分度，进一步减小体积
+strip = "symbols"     # 剥离调试符号，避免安装包虚胖
+panic = "abort"       # 省略异常栈展开表，降低运行期与内存开销
