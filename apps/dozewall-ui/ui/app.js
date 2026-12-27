@@ -922,6 +922,15 @@
     $("#autostart-toggle").checked = Boolean(state.config.autostart_enabled);
     $("#tray-icon-toggle").checked = state.config.ui?.show_tray_icon !== false;
     $("#shutdown-daemon-btn").disabled = !state.daemonOnline;
+    const trayDesc = $("#tray-icon-desc");
+    if (trayDesc) {
+      if (state.daemonOnline && state.diagnostics?.tray_status_note) {
+        trayDesc.textContent = state.diagnostics.tray_status_note;
+      } else {
+        trayDesc.textContent =
+          "右键托盘可快速暂停、查看资源占用、打开本界面或退出恢复原桌面";
+      }
+    }
     $("#cache-desc").textContent = `${state.cacheDirDisplay} · 已用 ${formatMb(state.cacheBytes)}`;
     applyThemeVisual(state.config.ui?.theme, state.config.ui?.accent);
   }

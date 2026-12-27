@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tao::event_loop::EventLoopProxy;
 
-use crate::daemon_client::{query_live_diagnostics, send_command, start_daemon_and_wait};
+use crate::daemon_client::{
+    ensure_daemon_ready_for_ui, query_live_diagnostics, send_command, start_daemon_and_wait,
+};
 use crate::library::{
     clear_thumbnail_cache, compute_cache_size_bytes, is_video_path, reveal_in_file_manager,
 };
@@ -120,7 +122,7 @@ fn dispatch_action(
         "bootstrap" => {
             let mut cfg = state.snapshot_config();
             cfg.autostart_enabled = is_autostart_enabled();
-            let diag = query_live_diagnostics();
+            let diag = ensure_daemon_ready_for_ui();
             UiRpcResponse::ok(
                 req.id,
                 BootstrapPayload {

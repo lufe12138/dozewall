@@ -88,6 +88,12 @@ pub struct DaemonEventEntry {
 /// 常驻后台实时健康体检快照（供“智能休眠”页与诊断面板展示真实数据）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonDiagnostics {
+    #[serde(default)]
+    pub daemon_version: String,
+    #[serde(default)]
+    pub tray_icon_active: bool,
+    #[serde(default)]
+    pub tray_status_note: String,
     pub desktop_mode_label: String,
     pub daemon_private_working_set_bytes: Option<u64>,
     pub daemon_working_set_bytes: u64,

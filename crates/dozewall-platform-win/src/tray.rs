@@ -13,12 +13,14 @@ use std::ffi::c_void;
 use crate::runtime::{WM_DOZEWALL_TRAY_CALLBACK, watcher_hwnd_raw};
 
 #[cfg(target_os = "windows")]
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, POINT, WPARAM};
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
     DeleteObject, HGDIOBJ,
 };
+#[cfg(target_os = "windows")]
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
@@ -27,9 +29,10 @@ use windows::Win32::UI::Shell::{
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    HICON, ICONINFO, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW, SetForegroundWindow, SetMenuDefaultItem,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
+    HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MB_ICONINFORMATION, MB_ICONWARNING,
+    MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW,
+    SetForegroundWindow, SetMenuDefaultItem, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WM_NULL,
 };
 #[cfg(target_os = "windows")]
 use windows::core::{BOOL, HSTRING, PCWSTR};
@@ -86,7 +89,7 @@ impl WinSystemTray {
                 return Err(PlatformError::new("主消息监听窗口未初始化，无法注册系统托盘"));
             }
             let hwnd = HWND(raw as *mut c_void);
-            let hicon = create_dozewall_tray_icon()?;
+            let hicon = load_embedded_tray_icon().or_else(|_| create_dozewall_tray_icon())?;
             let mut tray = Self {
                 hwnd,
                 hicon,
@@ -257,7 +260,10 @@ impl WinSystemTray {
         let nid = build_notify_data(self.hwnd, self.hicon, tip);
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &raw const nid) };
         if !ok.as_bool() {
-            return Err(PlatformError::new("注册 Windows 系统托盘图标失败"));
+            let err_code = unsafe { GetLastError().0 };
+            return Err(PlatformError::new(format!(
+                "注册 Windows 系统托盘图标失败 (Win32 error={err_code})"
+            )));
         }
         self.installed = true;
         Ok(())
@@ -341,6 +347,29 @@ fn build_notify_data(hwnd: HWND, hicon: HICON, tip: &str) -> NOTIFYICONDATAW {
         hIcon: hicon,
         szTip: tip_buf,
         ..Default::default()
+    }
+}
+
+/// 优先从当前可执行文件内嵌资源（ID = 1，`dozewall.ico`）加载 1A 液态玻璃原生高清托盘图标；
+/// 若未内嵌资源（例如裸跑调试构建）则回退到内存绘制的 32×32 ARGB 图标。
+#[cfg(target_os = "windows")]
+fn load_embedded_tray_icon() -> Result<HICON, PlatformError> {
+    unsafe {
+        let hinstance = GetModuleHandleW(None)
+            .map_err(|e| PlatformError::new(format!("获取模块句柄失败: {e}")))?;
+        let handle = LoadImageW(
+            Some(hinstance.into()),
+            PCWSTR(std::ptr::without_provenance::<u16>(1)),
+            IMAGE_ICON,
+            32,
+            32,
+            LR_DEFAULTCOLOR,
+        )
+        .map_err(|e| PlatformError::new(format!("加载内嵌托盘图标资源失败: {e}")))?;
+        if handle.is_invalid() {
+            return Err(PlatformError::new("内嵌托盘图标句柄无效"));
+        }
+        Ok(HICON(handle.0))
     }
 }
 

@@ -124,13 +124,18 @@ pub fn validate_public_http_url(raw: &str) -> Result<String, SourceError> {
     Ok(trimmed.to_string())
 }
 
-/// 构造共享超时的轻量 HTTP 客户端（显式启用系统原生 TLS：Windows SChannel / macOS Security.framework）。
+/// 构造共享超时的轻量 HTTP 客户端：
+/// - 显式启用系统原生 TLS（Windows SChannel / macOS Security.framework）与系统内置根证书库，
+///   避免 Windows 代理或系统证书链触发 `unable to find any user-specified roots`；
+/// - 自动继承环境变量及 Windows 系统代理设置。
 pub(crate) fn build_http_agent(timeout: Duration) -> ureq::Agent {
     let tls_config = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
     let config = ureq::Agent::config_builder()
         .tls_config(tls_config)
+        .proxy(ureq::Proxy::try_from_env())
         .timeout_global(Some(timeout))
         .user_agent(concat!("DozeWall/", env!("CARGO_PKG_VERSION")))
         .build();
@@ -245,5 +250,9 @@ mod tests {
             agent.config().tls_config().provider(),
             ureq::tls::TlsProvider::NativeTls
         );
+        assert!(matches!(
+            agent.config().tls_config().root_certs(),
+            ureq::tls::RootCerts::PlatformVerifier
+        ));
     }
 }

@@ -111,6 +111,8 @@ pub fn summarize_tray_state(snapshots: &[DisplayStatusSnapshot], is_manual_pause
 pub fn collect_daemon_diagnostics<H, P>(
     coordinator: &mut WallpaperCoordinator<H, WinMediaRenderer, P>,
     mode_label: &str,
+    tray_icon_active: bool,
+    tray_status_note: &str,
     recent_events: &VecDeque<DaemonEventEntry>,
 ) -> DaemonDiagnostics
 where
@@ -145,6 +147,9 @@ where
     }
 
     DaemonDiagnostics {
+        daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+        tray_icon_active,
+        tray_status_note: tray_status_note.to_string(),
         desktop_mode_label: mode_label.to_string(),
         daemon_private_working_set_bytes: mem.private_working_set_bytes,
         daemon_working_set_bytes: mem.working_set_bytes,

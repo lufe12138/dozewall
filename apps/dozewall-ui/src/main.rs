@@ -15,6 +15,8 @@ use dozewall_core::config::app_data_dir;
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
+#[cfg(target_os = "windows")]
+use tao::platform::windows::WindowBuilderExtWindows;
 use tao::window::{Icon, WindowBuilder};
 use wry::http::{Response, StatusCode, header};
 use wry::{WebContext, WebViewBuilder};
@@ -41,7 +43,7 @@ fn app_entry_url() -> &'static str {
     }
 }
 
-fn load_window_icon() -> Option<Icon> {
+fn decode_logo_rgba() -> Option<(Vec<u8>, u32, u32)> {
     let decoder = png::Decoder::new(Cursor::new(LOGO_1A_PNG));
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0u8; reader.output_buffer_size()?];
@@ -57,7 +59,55 @@ fn load_window_icon() -> Option<Icon> {
         }
         _ => return None,
     };
-    Icon::from_rgba(rgba, info.width, info.height).ok()
+    Some((rgba, info.width, info.height))
+}
+
+/// 区域平均下采样，将 512×512 主图标高质量缩放为 Windows 标题栏（32×32）与任务栏（64×64）原生图标尺寸。
+fn downsample_rgba(src: &[u8], src_w: u32, src_h: u32, dst_size: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (dst_size * dst_size * 4) as usize];
+    for dy in 0..dst_size {
+        let y0 = (dy * src_h) / dst_size;
+        let y1 = (((dy + 1) * src_h) / dst_size).max(y0 + 1).min(src_h);
+        for dx in 0..dst_size {
+            let x0 = (dx * src_w) / dst_size;
+            let x1 = (((dx + 1) * src_w) / dst_size).max(x0 + 1).min(src_w);
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            let mut sum_a = 0u64;
+            let mut count = 0u64;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = ((sy * src_w + sx) * 4) as usize;
+                    let a = src[i + 3] as u64;
+                    sum_r += src[i] as u64 * a;
+                    sum_g += src[i + 1] as u64 * a;
+                    sum_b += src[i + 2] as u64 * a;
+                    sum_a += a;
+                    count += 1;
+                }
+            }
+            let out_i = ((dy * dst_size + dx) * 4) as usize;
+            if sum_a > 0 && count > 0 {
+                out[out_i] = (sum_r / sum_a).min(255) as u8;
+                out[out_i + 1] = (sum_g / sum_a).min(255) as u8;
+                out[out_i + 2] = (sum_b / sum_a).min(255) as u8;
+                out[out_i + 3] = (sum_a / count).min(255) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn load_window_icons() -> (Option<Icon>, Option<Icon>) {
+    let Some((rgba, w, h)) = decode_logo_rgba() else {
+        return (None, None);
+    };
+    let small_rgba = downsample_rgba(&rgba, w, h, 32);
+    let big_rgba = downsample_rgba(&rgba, w, h, 64);
+    let small = Icon::from_rgba(small_rgba, 32, 32).ok();
+    let big = Icon::from_rgba(big_rgba, 64, 64).ok();
+    (small, big)
 }
 
 fn empty_response() -> Response<Cow<'static, [u8]>> {
@@ -147,9 +197,16 @@ fn main() {
         .with_title("DozeWall")
         .with_inner_size(LogicalSize::new(1240.0, 800.0))
         .with_min_inner_size(LogicalSize::new(920.0, 620.0));
-    if let Some(icon) = load_window_icon() {
+    let (small_icon, big_icon) = load_window_icons();
+    if let Some(icon) = small_icon {
         win_builder = win_builder.with_window_icon(Some(icon));
     }
+    #[cfg(target_os = "windows")]
+    if let Some(icon) = big_icon {
+        win_builder = win_builder.with_taskbar_icon(Some(icon));
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = big_icon;
 
     let window = win_builder
         .build(&event_loop)

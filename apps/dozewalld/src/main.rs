@@ -482,17 +482,20 @@ fn main() -> ExitCode {
         pws_label,
     );
 
-    let mut tray = if initial_config.ui.show_tray_icon {
+    let (mut tray, mut tray_status_note) = if initial_config.ui.show_tray_icon {
         match WinSystemTray::new("DozeWall - 正在运行") {
-            Ok(t) => Some(t),
+            Ok(t) => (
+                Some(t),
+                "已挂载到系统托盘（如未直接显示，请点任务栏右下角 ^ 展开查看）".to_string(),
+            ),
             Err(err) => {
                 eprintln!("警告: 注册系统托盘图标失败: {err}");
                 push_event(&mut recent_events, "red", format!("系统托盘图标注册失败: {err}"), "");
-                None
+                (None, err.to_string())
             }
         }
     } else {
-        None
+        (None, "已在设置中隐藏系统托盘图标".to_string())
     };
 
     // 非静默自启且当前尚未配置任何壁纸时，自动弹出按需管理界面引导用户挑选壁纸
@@ -629,6 +632,8 @@ fn main() -> ExitCode {
                         let diag = collect_daemon_diagnostics(
                             &mut coordinator,
                             mode_label,
+                            tray.is_some(),
+                            &tray_status_note,
                             &recent_events,
                         );
                         req.respond(DaemonResponse::Diagnostics(diag));
@@ -677,16 +682,25 @@ fn main() -> ExitCode {
                         playlist_ctrl.reload(&cfg);
                         if cfg.ui.show_tray_icon && tray.is_none() {
                             match WinSystemTray::new("DozeWall - 运行中") {
-                                Ok(t) => tray = Some(t),
-                                Err(err) => push_event(
-                                    &mut recent_events,
-                                    "red",
-                                    format!("恢复系统托盘图标失败: {err}"),
-                                    "",
-                                ),
+                                Ok(t) => {
+                                    tray_status_note =
+                                        "已挂载到系统托盘（如未直接显示，请点任务栏右下角 ^ 展开查看）"
+                                            .to_string();
+                                    tray = Some(t);
+                                }
+                                Err(err) => {
+                                    tray_status_note = err.to_string();
+                                    push_event(
+                                        &mut recent_events,
+                                        "red",
+                                        format!("恢复系统托盘图标失败: {err}"),
+                                        "",
+                                    );
+                                }
                             }
                         } else if !cfg.ui.show_tray_icon && tray.is_some() {
                             tray = None;
+                            tray_status_note = "已在设置中隐藏系统托盘图标".to_string();
                         }
                         push_event(&mut recent_events, "blue", "已同步扩展与托盘偏好配置", "");
                         req.respond(DaemonResponse::Ack);
@@ -710,7 +724,13 @@ fn main() -> ExitCode {
             );
         }
         WinDesktopEvent::DiagnosticsTimer => {
-            let diag = collect_daemon_diagnostics(&mut coordinator, mode_label, &recent_events);
+            let diag = collect_daemon_diagnostics(
+                &mut coordinator,
+                mode_label,
+                tray.is_some(),
+                &tray_status_note,
+                &recent_events,
+            );
             let report = format_diagnostics_report(&diag);
             println!("\n--- 运行稳态诊断报告（起播 3 秒后实测）---\n{report}\n------------------------------------------\n");
         }
@@ -763,8 +783,13 @@ fn main() -> ExitCode {
                         );
                     }
                     TrayMenuAction::ShowDiagnostics => {
-                        let diag =
-                            collect_daemon_diagnostics(&mut coordinator, mode_label, &recent_events);
+                        let diag = collect_daemon_diagnostics(
+                            &mut coordinator,
+                            mode_label,
+                            tray.is_some(),
+                            &tray_status_note,
+                            &recent_events,
+                        );
                         let report = format_diagnostics_report(&diag);
                         show_info_dialog("DozeWall 运行状态与内存体检", &report);
                     }
