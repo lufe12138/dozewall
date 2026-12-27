@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::model::{DisplayId, PowerPolicy, WallpaperAsset};
 
 /// 当前配置文件结构版本号（便于未来无痛平滑迁移）。
-pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+///
+/// - v1 -> v2：修复 v0.4.0 首次生成默认配置时 `show_tray_icon` 误落盘为 `false` 的问题。
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 
 /// 界面主题模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -40,7 +42,7 @@ pub enum AccentColor {
 }
 
 /// 界面外观偏好。
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPreferences {
     #[serde(default)]
     pub theme: ThemeMode,
@@ -48,6 +50,16 @@ pub struct UiPreferences {
     pub accent: AccentColor,
     #[serde(default = "default_true")]
     pub show_tray_icon: bool,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::default(),
+            accent: AccentColor::default(),
+            show_tray_icon: true,
+        }
+    }
 }
 
 /// 本地壁纸库条目（支持用户本地导入与从动态社区源下载入库的壁纸）。
@@ -264,7 +276,8 @@ impl AppConfig {
             .map_err(|e| format!("读取配置文件失败 ({}): {e}", path.display()))?;
         let mut cfg: AppConfig = serde_json::from_str(&raw)
             .map_err(|e| format!("解析配置文件失败 ({}): {e}", path.display()))?;
-        if cfg.schema_version == 0 {
+        if cfg.schema_version < 2 {
+            cfg.ui.show_tray_icon = true;
             cfg.schema_version = CONFIG_SCHEMA_VERSION;
         }
         Ok(cfg)
@@ -363,7 +376,34 @@ mod tests {
         let _ = fs::remove_file(&path);
         let cfg = AppConfig::load_from_path(&path).expect("load default");
         assert_eq!(cfg.schema_version, CONFIG_SCHEMA_VERSION);
+        assert!(cfg.ui.show_tray_icon);
         assert!(!cfg.sources.is_empty());
         assert!(!cfg.extensions.playlist_enabled);
+    }
+
+    #[test]
+    fn migrates_v1_tray_icon_default_and_preserves_v2_explicit_choice() {
+        let dir = std::env::temp_dir().join(format!("dozewall-cfg-mig-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let _ = fs::create_dir_all(&dir);
+
+        // 模拟 v0.4.0 (schema v1) 误写为 false 的配置文件
+        fs::write(
+            &path,
+            r#"{"schema_version":1,"ui":{"theme":"light","accent":"blue","show_tray_icon":false}}"#,
+        )
+        .expect("write v1");
+        let migrated = AppConfig::load_from_path(&path).expect("load v1");
+        assert_eq!(migrated.schema_version, CONFIG_SCHEMA_VERSION);
+        assert!(migrated.ui.show_tray_icon);
+
+        // v2 下用户主动关闭托盘图标应严格保留
+        let mut v2_cfg = migrated;
+        v2_cfg.ui.show_tray_icon = false;
+        v2_cfg.save_to_path(&path).expect("save v2");
+        let reloaded = AppConfig::load_from_path(&path).expect("reload v2");
+        assert!(!reloaded.ui.show_tray_icon);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

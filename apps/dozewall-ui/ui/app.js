@@ -921,6 +921,7 @@
     $("#app-version").textContent = `v${state.version}`;
     $("#autostart-toggle").checked = Boolean(state.config.autostart_enabled);
     $("#tray-icon-toggle").checked = state.config.ui?.show_tray_icon !== false;
+    $("#shutdown-daemon-btn").disabled = !state.daemonOnline;
     $("#cache-desc").textContent = `${state.cacheDirDisplay} · 已用 ${formatMb(state.cacheBytes)}`;
     applyThemeVisual(state.config.ui?.theme, state.config.ui?.accent);
   }
@@ -1270,6 +1271,18 @@
       { show_tray_icon: e.target.checked },
       e.target.checked ? "已恢复显示系统托盘图标" : "已隐藏系统托盘图标"
     );
+  });
+
+  $("#shutdown-daemon-btn").addEventListener("click", async () => {
+    try {
+      await invoke("shutdown_daemon");
+      state.daemonOnline = false;
+      state.diagnostics = null;
+      renderAll();
+      showToast("已安全退出后台守护并恢复系统原生壁纸");
+    } catch (err) {
+      showToast(`停止后台失败：${err.message}`);
+    }
   });
 
   $("#clear-cache-btn").addEventListener("click", async () => {

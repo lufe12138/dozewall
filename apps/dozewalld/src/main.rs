@@ -487,6 +487,7 @@ fn main() -> ExitCode {
             Ok(t) => Some(t),
             Err(err) => {
                 eprintln!("警告: 注册系统托盘图标失败: {err}");
+                push_event(&mut recent_events, "red", format!("系统托盘图标注册失败: {err}"), "");
                 None
             }
         }
@@ -675,7 +676,15 @@ fn main() -> ExitCode {
                         let cfg = AppConfig::load_default_or_fallback();
                         playlist_ctrl.reload(&cfg);
                         if cfg.ui.show_tray_icon && tray.is_none() {
-                            tray = WinSystemTray::new("DozeWall - 运行中").ok();
+                            match WinSystemTray::new("DozeWall - 运行中") {
+                                Ok(t) => tray = Some(t),
+                                Err(err) => push_event(
+                                    &mut recent_events,
+                                    "red",
+                                    format!("恢复系统托盘图标失败: {err}"),
+                                    "",
+                                ),
+                            }
                         } else if !cfg.ui.show_tray_icon && tray.is_some() {
                             tray = None;
                         }

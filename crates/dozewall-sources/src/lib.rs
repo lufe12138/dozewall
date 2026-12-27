@@ -124,9 +124,13 @@ pub fn validate_public_http_url(raw: &str) -> Result<String, SourceError> {
     Ok(trimmed.to_string())
 }
 
-/// 构造共享超时的轻量 HTTP 客户端。
+/// 构造共享超时的轻量 HTTP 客户端（显式启用系统原生 TLS：Windows SChannel / macOS Security.framework）。
 pub(crate) fn build_http_agent(timeout: Duration) -> ureq::Agent {
+    let tls_config = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .build();
     let config = ureq::Agent::config_builder()
+        .tls_config(tls_config)
         .timeout_global(Some(timeout))
         .user_agent(concat!("DozeWall/", env!("CARGO_PKG_VERSION")))
         .build();
@@ -232,5 +236,14 @@ mod tests {
         assert!(validate_public_http_url("javascript:alert(1)").is_err());
         assert!(validate_public_http_url("https://").is_err());
         assert!(validate_public_http_url("https://bad host.com/a.json").is_err());
+    }
+
+    #[test]
+    fn http_agent_uses_native_tls_provider() {
+        let agent = build_http_agent(DEFAULT_FEED_TIMEOUT);
+        assert_eq!(
+            agent.config().tls_config().provider(),
+            ureq::tls::TlsProvider::NativeTls
+        );
     }
 }

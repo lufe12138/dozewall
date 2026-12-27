@@ -153,6 +153,12 @@ fn dispatch_action(
             ),
             Err(err) => UiRpcResponse::err(req.id, err),
         },
+        "shutdown_daemon" => match send_command(&UiToDaemonCommand::ShutdownDaemon) {
+            Ok(DaemonResponse::Ack) => UiRpcResponse::ok(req.id, json!({ "daemon_online": false })),
+            Ok(DaemonResponse::Error { reason }) => UiRpcResponse::err(req.id, reason),
+            Err(err) => UiRpcResponse::err(req.id, err),
+            _ => UiRpcResponse::ok(req.id, json!({ "daemon_online": false })),
+        },
         "apply_wallpaper" => handle_apply_wallpaper(state, req),
         "clear_display_wallpaper" => handle_clear_display(state, req),
         "set_manual_pause" => handle_set_manual_pause(req),
