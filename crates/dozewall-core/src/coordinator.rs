@@ -237,6 +237,9 @@ where
     /// 处理来自托盘菜单或独立管理界面的控制指令。
     pub fn handle_command(&mut self, command: UiToDaemonCommand) -> DaemonResponse {
         match command {
+            UiToDaemonCommand::Ping => DaemonResponse::Pong {
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            },
             UiToDaemonCommand::QueryStatus => match self.collect_status() {
                 Ok((displays, offline_configured_displays)) => DaemonResponse::Status {
                     displays,
@@ -246,6 +249,9 @@ where
                 Err(err) => DaemonResponse::Error {
                     reason: err.to_string(),
                 },
+            },
+            UiToDaemonCommand::QueryDiagnostics => DaemonResponse::Error {
+                reason: "实时诊断快照需由守护进程层聚合返回".to_string(),
             },
             UiToDaemonCommand::SetWallpaper { display_id, asset } => {
                 match self.assign_wallpaper(display_id, asset) {
@@ -281,6 +287,13 @@ where
                 }
                 DaemonResponse::Ack
             }
+            UiToDaemonCommand::ReattachDesktop => match self.on_shell_restarted() {
+                Ok(()) => DaemonResponse::Ack,
+                Err(err) => DaemonResponse::Error {
+                    reason: err.to_string(),
+                },
+            },
+            UiToDaemonCommand::ReloadExtensions => DaemonResponse::Ack,
             UiToDaemonCommand::ShutdownDaemon => match self.shutdown() {
                 Ok(()) => DaemonResponse::Ack,
                 Err(err) => DaemonResponse::Error {

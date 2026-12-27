@@ -1,11 +1,13 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 /// 物理显示器的稳定设备身份标识（跨平台统一字符串表示，与主副屏排序及当前坐标无关）。
 ///
 /// - Windows 优先取硬件显示器设备路径（如 `win-path:\\?\display#...`）；
 /// - 若虚拟屏幕缺失唯一硬件路径，则标记为不可靠降级标识（如 `win-gdi:\\.\display1`），避免按顺序盲目猜测。
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DisplayId(pub String);
 
 impl DisplayId {
@@ -25,7 +27,7 @@ impl fmt::Display for DisplayId {
 }
 
 /// 显示器在桌面虚拟坐标系中的位置与物理像素尺寸。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayBounds {
     pub x: i32,
     pub y: i32,
@@ -34,7 +36,7 @@ pub struct DisplayBounds {
 }
 
 /// 显示器描述信息（严格分离“后台稳定硬件身份 `id`”与“面向用户的当前展示序号 `display_index`”）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayInfo {
     /// 后台绑定壁纸分配关系使用的稳定设备身份。
     pub id: DisplayId,
@@ -51,7 +53,8 @@ pub struct DisplayInfo {
 }
 
 /// 第一阶段严格限定的轻量级壁纸资源类型（不引入重型网页内核）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum WallpaperKind {
     /// 静态图片壁纸（如 PNG / JPEG / BMP / WebP）。
     StaticImage,
@@ -63,7 +66,7 @@ pub enum WallpaperKind {
 }
 
 /// 壁纸画面在屏幕上的填充模式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ScaleMode {
     /// 等比裁剪铺满屏幕（默认）。
     #[default]
@@ -75,7 +78,7 @@ pub enum ScaleMode {
 }
 
 /// 单个壁纸用户配置项（回答“用户希望这块屏幕显示什么”）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WallpaperAsset {
     pub path: PathBuf,
     pub kind: WallpaperKind,
@@ -83,7 +86,7 @@ pub struct WallpaperAsset {
 }
 
 /// 省电与遮挡休眠策略配置。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerPolicy {
     /// 当单个显示器被普通最大化窗口遮挡时，暂停解码并保留静态帧。
     pub pause_when_occluded: bool,
@@ -104,7 +107,8 @@ impl Default for PowerPolicy {
 }
 
 /// 单块显示器上壁纸的目标运行状态（回答“当前环境下应该怎样运行”）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RenderState {
     /// 桌面可见，硬件解码器正常播放。
     Playing,
@@ -115,7 +119,8 @@ pub enum RenderState {
 }
 
 /// 标记底层操作失败发生的具体环节，便于界面展示与故障定位。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FailureStep {
     /// 采样系统或显示器环境失败。
     ProbeEnvironment,
@@ -130,14 +135,15 @@ pub enum FailureStep {
 }
 
 /// 记录最近一次单屏操作或自动恢复的错误详情。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationError {
     pub step: FailureStep,
     pub reason: String,
 }
 
 /// 单块屏幕壁纸资源的实际可用状态（回答“现在画面是否可用、处于什么生命周期阶段”）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
 pub enum ResourceState {
     /// 资源与承载窗口已释放（如尚未设置壁纸、屏幕离线、或处于深度休眠状态）。
     Released,
@@ -156,7 +162,7 @@ pub enum ResourceState {
 }
 
 /// 单块显示器的实时外部环境快照。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DisplayEnvironment {
     /// 该显示器是否已被普通窗口大面积遮挡（例如遮挡率 >= 95%）。
     pub is_occluded: bool,
@@ -165,7 +171,7 @@ pub struct DisplayEnvironment {
 }
 
 /// 系统全局电源与会话环境快照。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SystemEnvironment {
     /// 系统当前是否处于锁屏或显示器关闭状态。
     pub is_session_locked_or_display_off: bool,

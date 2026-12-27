@@ -8,7 +8,9 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 #[cfg(target_os = "windows")]
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, WPARAM,
+};
 #[cfg(target_os = "windows")]
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFShutdown, MFStartup};
 #[cfg(target_os = "windows")]
@@ -31,7 +33,7 @@ use windows::Win32::System::RemoteDesktop::{
 #[cfg(target_os = "windows")]
 use windows::Win32::System::SystemInformation::GetLocalTime;
 #[cfg(target_os = "windows")]
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -65,6 +67,8 @@ pub(crate) const WM_DOZEWALL_TRAY_CALLBACK: u32 = WM_APP + 7;
 const WM_DOZEWALL_TRAY_MENU: u32 = WM_APP + 8;
 #[cfg(target_os = "windows")]
 const WM_DOZEWALL_TRAY_DBLCLICK: u32 = WM_APP + 9;
+#[cfg(target_os = "windows")]
+const WM_DOZEWALL_IPC_COMMAND: u32 = WM_APP + 10;
 #[cfg(target_os = "windows")]
 const DIAGNOSTICS_TIMER_ID: usize = 1;
 #[cfg(target_os = "windows")]
@@ -105,8 +109,83 @@ pub enum WinDesktopEvent {
     EnvironmentCheckTick,
     /// 用户右键点击系统托盘图标，请求弹出控制菜单。
     TrayContextMenuRequested,
-    /// 用户左键双击系统托盘图标，快捷打开状态与内存体检。
+    /// 用户左键双击系统托盘图标，快捷打开管理界面。
     TrayDoubleClicked,
+    /// 本地 IPC 管道收到来自 `dozewall-ui` 或命令行的新控制指令。
+    IpcCommandReceived,
+}
+
+/// 后台守护进程单实例互斥守卫（防止重复启动多个 `dozewalld` 实例互相争抢桌面夹层）。
+pub struct SingleInstanceGuard {
+    #[cfg(target_os = "windows")]
+    handle: HANDLE,
+}
+
+impl SingleInstanceGuard {
+    /// 尝试抢占全局守护单实例锁；返回 `Ok(Some(guard))` 表示当前为唯一实例，返回 `Ok(None)` 表示后台已在运行。
+    pub fn try_acquire() -> Result<Option<Self>, PlatformError> {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            let handle = CreateMutexW(None, false, w!("Local\\DozeWallDaemonSingleInstance"))
+                .map_err(|e| PlatformError::new(format!("创建单实例互斥锁失败: {e}")))?;
+            if handle.is_invalid() {
+                return Err(PlatformError::new("单实例互斥锁句柄无效"));
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(handle);
+                return Ok(None);
+            }
+            Ok(Some(Self { handle }))
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(Some(Self {}))
+        }
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        unsafe {
+            if !self.handle.is_invalid() {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// 查找并拉起位于当前可执行文件同目录下的配套二进制（如由 `dozewalld` 拉起 `dozewall-ui.exe`，或反之）。
+pub fn spawn_sibling_executable(base_name: &str, args: &[&str]) -> Result<(), PlatformError> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| PlatformError::new(format!("获取当前程序路径失败: {e}")))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| PlatformError::new("无法解析当前程序所在目录"))?;
+
+    #[cfg(target_os = "windows")]
+    let file_name = if base_name.ends_with(".exe") {
+        base_name.to_string()
+    } else {
+        format!("{base_name}.exe")
+    };
+    #[cfg(not(target_os = "windows"))]
+    let file_name = base_name.trim_end_matches(".exe").to_string();
+
+    let target = exe_dir.join(&file_name);
+    if !target.exists() {
+        return Err(PlatformError::new(format!(
+            "未在同目录找到配套程序: {}",
+            target.display()
+        )));
+    }
+
+    let mut cmd = std::process::Command::new(&target);
+    cmd.args(args);
+    cmd.spawn()
+        .map_err(|e| PlatformError::new(format!("启动 {} 失败: {e}", target.display())))?;
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -221,6 +300,18 @@ pub fn schedule_diagnostics_snapshot_ms(delay_ms: u32) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = delay_ms;
+    }
+}
+
+/// 由本地命名管道监听线程调用，唤醒主线程事件循环立即处理来自 `dozewall-ui` 的指令。
+#[cfg(target_os = "windows")]
+pub(crate) fn notify_main_loop_ipc_command() {
+    let raw = WATCHER_HWND_RAW.load(Ordering::SeqCst);
+    if raw != 0 {
+        let hwnd = HWND(raw as *mut c_void);
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_DOZEWALL_IPC_COMMAND, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -398,6 +489,10 @@ where
                 }
                 WM_DOZEWALL_TRAY_DBLCLICK => {
                     on_desktop_event(WinDesktopEvent::TrayDoubleClicked);
+                    continue;
+                }
+                WM_DOZEWALL_IPC_COMMAND => {
+                    on_desktop_event(WinDesktopEvent::IpcCommandReceived);
                     continue;
                 }
                 WM_DOZEWALL_REQUEST_QUIT => {

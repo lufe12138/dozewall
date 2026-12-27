@@ -28,8 +28,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
     HICON, ICONINFO, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW, SetForegroundWindow, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
+    MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW, SetForegroundWindow, SetMenuDefaultItem,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
 };
 #[cfg(target_os = "windows")]
 use windows::core::{BOOL, HSTRING, PCWSTR};
@@ -37,6 +37,7 @@ use windows::core::{BOOL, HSTRING, PCWSTR};
 /// 托盘右键菜单触发的用户动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayMenuAction {
+    OpenManager,
     TogglePause,
     ShowDiagnostics,
     ToggleOcclusionPause,
@@ -50,6 +51,8 @@ const TRAY_ICON_UID: u32 = 0xD02E;
 
 #[cfg(target_os = "windows")]
 const CMD_STATUS_HEADER: usize = 1000;
+#[cfg(target_os = "windows")]
+const CMD_OPEN_MANAGER: usize = 1006;
 #[cfg(target_os = "windows")]
 const CMD_TOGGLE_PAUSE: usize = 1001;
 #[cfg(target_os = "windows")]
@@ -150,6 +153,7 @@ impl WinSystemTray {
             };
 
             let status_h = HSTRING::from(status_line);
+            let open_ui_h = HSTRING::from("打开管理中心...");
             let pause_h = HSTRING::from(if is_manual_paused {
                 "恢复壁纸播放"
             } else {
@@ -168,6 +172,8 @@ impl WinSystemTray {
                 PCWSTR(status_h.as_ptr()),
             );
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_MANAGER, PCWSTR(open_ui_h.as_ptr()));
+            let _ = SetMenuDefaultItem(hmenu, CMD_OPEN_MANAGER as u32, 0);
             let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_PAUSE, PCWSTR(pause_h.as_ptr()));
             let _ = AppendMenuW(
                 hmenu,
@@ -222,6 +228,7 @@ impl WinSystemTray {
             let _ = DestroyMenu(hmenu);
 
             match cmd.0 as usize {
+                CMD_OPEN_MANAGER => Some(TrayMenuAction::OpenManager),
                 CMD_TOGGLE_PAUSE => Some(TrayMenuAction::TogglePause),
                 CMD_SHOW_DIAGNOSTICS => Some(TrayMenuAction::ShowDiagnostics),
                 CMD_TOGGLE_OCCLUSION => Some(TrayMenuAction::ToggleOcclusionPause),
@@ -337,7 +344,7 @@ fn build_notify_data(hwnd: HWND, hicon: HICON, tip: &str) -> NOTIFYICONDATAW {
     }
 }
 
-/// 在内存中绘制一枚 32×32 ARGB 极简托盘图标（深靛蓝圆角底 + 青色播放徽标），在深浅色任务栏上均清晰可见。
+/// 在内存中绘制一枚 32×32 ARGB 托盘图标（与 1A「晴空极光液态玻璃折页」主视觉同源），在深浅色任务栏上均通透锐利。
 #[cfg(target_os = "windows")]
 fn create_dozewall_tray_icon() -> Result<HICON, PlatformError> {
     const SIZE: i32 = 32;
@@ -367,31 +374,58 @@ fn create_dozewall_tray_icon() -> Result<HICON, PlatformError> {
         for y in 0..SIZE {
             for x in 0..SIZE {
                 let idx = ((y * SIZE + x) * 4) as usize;
-                // 圆角方形徽章（边距 2px，圆角半径 6px）
-                let in_badge = is_inside_rounded_rect(x, y, 2, 2, 29, 29, 6);
-                let in_border = in_badge && !is_inside_rounded_rect(x, y, 4, 4, 27, 27, 4);
-                // 中心向右播放三角形（x: 11..23, y 随 x 收窄）
-                let in_play = if (11..=23).contains(&x) {
-                    let progress = (x - 11) as f32 / 12.0;
-                    let half_h = (1.0 - progress) * 7.5;
-                    ((y as f32) - 15.5).abs() <= half_h
-                } else {
-                    false
-                };
+                let nx = (x as f32 + 0.5) / SIZE as f32;
+                let ny = (y as f32 + 0.5) / SIZE as f32;
 
-                let (b, g, r, a) = if in_play {
-                    (255u8, 224u8, 96u8, 255u8) // 亮青色播放三角
-                } else if in_border {
-                    (230u8, 178u8, 56u8, 255u8) // 蓝青色高光边框
-                } else if in_badge {
-                    (46u8, 30u8, 20u8, 255u8) // 深靛蓝底色
-                } else {
-                    (0u8, 0u8, 0u8, 0u8) // 透明外缘
-                };
-                pixels[idx] = b;
-                pixels[idx + 1] = g;
-                pixels[idx + 2] = r;
-                pixels[idx + 3] = a;
+                let in_tile = is_inside_rounded_rect(x, y, 2, 2, 29, 29, 7);
+                if !in_tile {
+                    pixels[idx] = 0;
+                    pixels[idx + 1] = 0;
+                    pixels[idx + 2] = 0;
+                    pixels[idx + 3] = 0;
+                    continue;
+                }
+
+                // 晴空天蓝到冰川青的柔和极光渐变底面
+                let diag = (nx * 0.65 + ny * 0.55).clamp(0.0, 1.0);
+                let mut r = 24.0 + diag * 32.0;
+                let mut g = 94.0 + diag * 124.0;
+                let mut b = 224.0 + diag * 31.0;
+
+                // 内层乳白半透液态玻璃画布（右下角斜线掀起露出青蓝极光）
+                let in_sheet = is_inside_rounded_rect(x, y, 7, 7, 24, 24, 4);
+                let peel_dist = (x as f32 - 18.0) * 0.75 + (y as f32 - 18.0) * 0.66;
+                if in_sheet {
+                    if peel_dist < 1.2 {
+                        // 乳白半透磨砂玻璃面
+                        let fold_hi = (1.0 - (peel_dist.abs() / 3.2).min(1.0)) * 0.35;
+                        r = r * 0.25 + 240.0 * 0.75 + fold_hi * 15.0;
+                        g = g * 0.25 + 247.0 * 0.75 + fold_hi * 8.0;
+                        b = b * 0.25 + 255.0 * 0.75;
+                    } else if peel_dist < 3.6 {
+                        // 卷角贴合接触阴影
+                        r *= 0.62;
+                        g *= 0.70;
+                        b *= 0.85;
+                    } else {
+                        // 右下角掀开后透出的高亮冰川青极光
+                        r = 86.0;
+                        g = 232.0;
+                        b = 255.0;
+                    }
+                }
+
+                // 顶部 1px 苹果式高光微边
+                if y <= 3 && is_inside_rounded_rect(x, y, 3, 2, 28, 4, 4) {
+                    r = (r + 48.0).min(255.0);
+                    g = (g + 48.0).min(255.0);
+                    b = (b + 48.0).min(255.0);
+                }
+
+                pixels[idx] = b.clamp(0.0, 255.0) as u8;
+                pixels[idx + 1] = g.clamp(0.0, 255.0) as u8;
+                pixels[idx + 2] = r.clamp(0.0, 255.0) as u8;
+                pixels[idx + 3] = 255;
             }
         }
 

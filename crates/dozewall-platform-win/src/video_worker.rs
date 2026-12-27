@@ -995,7 +995,8 @@ pub fn run_video_worker_process() -> Result<(), String> {
             | WinDesktopEvent::DisplayLayoutChanged
             | WinDesktopEvent::DiagnosticsTimer
             | WinDesktopEvent::TrayContextMenuRequested
-            | WinDesktopEvent::TrayDoubleClicked => {}
+            | WinDesktopEvent::TrayDoubleClicked
+            | WinDesktopEvent::IpcCommandReceived => {}
         });
 
         // 显式先销毁视频会话（释放 D3D11 + 销毁 video_hwnd），再让 _guard 执行 MFShutdown / CoUninitialize

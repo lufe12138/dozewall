@@ -1,0 +1,1311 @@
+(() => {
+  "use strict";
+
+  // ==================== Native Rust IPC RPC Bridge ====================
+  let nextRpcId = 1;
+  const pendingRpc = new Map();
+
+  window.__dozewallReply = (resp) => {
+    const entry = pendingRpc.get(resp.id);
+    if (!entry) return;
+    pendingRpc.delete(resp.id);
+    if (resp.ok) {
+      entry.resolve(resp.data);
+    } else {
+      entry.reject(new Error(resp.error || "操作失败"));
+    }
+  };
+
+  window.__dozewallEvent = (ev) => {
+    if (ev.event === "download_progress" && ev.payload) {
+      const { remote_id, percent } = ev.payload;
+      state.downloadProgress.set(remote_id, percent);
+      if (state.activeView === "discover") renderDiscoverView();
+    }
+  };
+
+  function invoke(action, payload = {}) {
+    return new Promise((resolve, reject) => {
+      if (!window.ipc || typeof window.ipc.postMessage !== "function") {
+        reject(new Error("未连接到本地宿主引擎"));
+        return;
+      }
+      const id = nextRpcId++;
+      pendingRpc.set(id, { resolve, reject });
+      window.ipc.postMessage(JSON.stringify({ id, action, payload }));
+    });
+  }
+
+  // ==================== Live Application State ====================
+  const state = {
+    activeView: "library",
+    version: "0.4.0",
+    daemonOnline: false,
+    diagnostics: null,
+    config: null,
+    cacheBytes: 0,
+    cacheDirDisplay: "",
+    selectedDisplayId: null,
+    libraryFilter: "all",
+    libraryQuery: "",
+    discoverSource: "all",
+    discoverCat: "all",
+    discoverQuery: "",
+    discoverLoading: false,
+    discoverLoadedOnce: false,
+    discoverItems: [],
+    discoverSummaries: [],
+    downloadProgress: new Map(),
+    inspectorWpId: null,
+    draftScale: "Fill",
+    draftVolume: 0,
+  };
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  let toastTimer = null;
+  function hideToast() {
+    clearTimeout(toastTimer);
+    $("#toast").classList.remove("show");
+  }
+  function showToast(msg) {
+    const el = $("#toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2400);
+  }
+
+  function formatMb(bytes) {
+    if (bytes == null || Number.isNaN(bytes)) return "—";
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function getDisplays() {
+    return state.diagnostics?.displays || [];
+  }
+
+  function getSelectedDisplay() {
+    const list = getDisplays();
+    if (list.length === 0) return null;
+    const found = list.find((d) => d.display.id === state.selectedDisplayId);
+    if (found) return found;
+    state.selectedDisplayId = list[0].display.id;
+    return list[0];
+  }
+
+  function getLibrary() {
+    return state.config?.local_library || [];
+  }
+
+  function findLocalByPath(path) {
+    if (!path) return null;
+    return getLibrary().find((w) => w.path === path) || null;
+  }
+
+  function findLocalById(id) {
+    return getLibrary().find((w) => w.id === id) || null;
+  }
+
+  function getMonitorStatusLabel(snap) {
+    if (!snap.desired_wallpaper) return "系统原底图";
+    if (snap.target_state === "suspended_zero_vram") return "深度休眠";
+    if (snap.target_state === "paused_keep_frame") {
+      if (snap.desired_wallpaper.kind?.type === "static_image") return "静态保帧";
+      return state.diagnostics?.manual_paused ? "手动暂停保帧" : "遮挡/省电保帧";
+    }
+    return "硬解播放中";
+  }
+
+  function buildLocalMediaPreviewHtml(item, className = "") {
+    const cls = className ? ` class="${className}"` : "";
+    if (item.thumbnail_path) {
+      return `<img${cls} src="media/${encodeURIComponent(item.id)}?thumb=1" alt="${escapeHtml(item.title)}" loading="lazy" />`;
+    }
+    if (item.kind === "video") {
+      return `<video${cls} src="media/${encodeURIComponent(item.id)}#t=0.1" muted playsinline preload="metadata"></video>`;
+    }
+    return `<img${cls} src="media/${encodeURIComponent(item.id)}" alt="${escapeHtml(item.title)}" loading="lazy" />`;
+  }
+
+  // ==================== Theme & Accent Application ====================
+  function applyThemeVisual(themeChoice, accentChoice) {
+    const resolved =
+      themeChoice === "system"
+        ? window.matchMedia("(prefers-color-scheme: dark)").matches
+          ? "dark"
+          : "light"
+        : themeChoice || "light";
+
+    document.documentElement.dataset.theme = resolved;
+    document.documentElement.dataset.accent = accentChoice || "blue";
+
+    $$("#theme-picker .theme-opt").forEach((b) =>
+      b.classList.toggle("active", b.dataset.themeChoice === (themeChoice || "light"))
+    );
+    $$("[data-quick-theme]").forEach((b) =>
+      b.classList.toggle("active", b.dataset.quickTheme === resolved)
+    );
+    $$("#accent-picker .accent-dot").forEach((b) =>
+      b.classList.toggle("active", b.dataset.accentChoice === (accentChoice || "blue"))
+    );
+  }
+
+  async function saveUiPref(patch, toastLabel) {
+    if (!state.config) return;
+    const nextUi = { ...state.config.ui, ...patch };
+    state.config.ui = nextUi;
+    applyThemeVisual(nextUi.theme, nextUi.accent);
+    try {
+      const res = await invoke("update_ui_preferences", nextUi);
+      if (res?.config) state.config = res.config;
+      if (toastLabel) showToast(toastLabel);
+    } catch (err) {
+      showToast(`保存外观设置失败：${err.message}`);
+    }
+  }
+
+  // ==================== Navigation ====================
+  const VIEW_TITLES = {
+    library: "我的壁纸",
+    discover: "发现壁纸",
+    displays: "多屏管理",
+    power: "智能休眠",
+    extensions: "壁纸源与扩展",
+    "ext-playlist": "定时轮播",
+    general: "通用与外观",
+  };
+
+  function switchView(viewId) {
+    state.activeView = viewId;
+    $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === viewId));
+    $$(".view-section").forEach((s) => s.classList.toggle("active", s.id === `view-${viewId}`));
+    $("#topbar-title").textContent = VIEW_TITLES[viewId] || "DozeWall";
+    $("#topbar-library-tools").style.display = viewId === "library" ? "flex" : "none";
+    $("#topbar-discover-tools").style.display = viewId === "discover" ? "flex" : "none";
+    $("#topbar-power-tools").style.display = viewId === "power" ? "flex" : "none";
+    closeDrawer();
+    hideToast();
+
+    if (viewId === "discover" && !state.discoverLoadedOnce) {
+      loadDiscoverCatalog();
+    }
+    if (viewId === "power" || viewId === "displays") {
+      refreshDaemonState();
+    }
+  }
+
+  $$(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => switchView(btn.dataset.view));
+  });
+
+  // ==================== Renderers ====================
+  function renderDaemonChrome() {
+    const dot = $("#daemon-dot");
+    const banner = $("#offline-banner");
+    const displays = getDisplays();
+    $("#nav-displays-count").textContent = `${displays.length} 屏`;
+
+    if (!state.daemonOnline || !state.diagnostics) {
+      dot.className = "status-dot offline";
+      $("#daemon-title").textContent = "后台守护未运行";
+      $("#daemon-desc").textContent = "点击此处或顶部按钮拉起";
+      banner.classList.add("visible");
+      return;
+    }
+
+    banner.classList.remove("visible");
+    const pwsBytes =
+      state.diagnostics.daemon_private_working_set_bytes ??
+      state.diagnostics.daemon_working_set_bytes;
+    const allSuspended =
+      displays.some((d) => d.desired_wallpaper) &&
+      displays
+        .filter((d) => d.desired_wallpaper)
+        .every((d) => d.target_state === "suspended_zero_vram");
+
+    if (allSuspended) {
+      dot.className = "status-dot paused";
+      $("#daemon-title").textContent = "深度休眠中";
+      $("#daemon-desc").textContent = `常驻 ${formatMb(pwsBytes)} · 显存 0.0 MB`;
+    } else if (state.diagnostics.manual_paused) {
+      dot.className = "status-dot paused";
+      $("#daemon-title").textContent = "已手动暂停";
+      $("#daemon-desc").textContent = `常驻 ${formatMb(pwsBytes)} · 关窗即退`;
+    } else {
+      dot.className = "status-dot";
+      $("#daemon-title").textContent = "后台守护运行中";
+      $("#daemon-desc").textContent = `常驻 ${formatMb(pwsBytes)} · 关窗即退`;
+    }
+  }
+
+  function renderMonitorStrip() {
+    const host = $("#library-monitor-tabs");
+    host.innerHTML = "";
+    const displays = getDisplays();
+    const active = getSelectedDisplay();
+
+    if (displays.length === 0) {
+      host.innerHTML = `<span style="font-size:12.5px;color:var(--text-secondary);">启动后台守护后即可按物理屏幕独立分配壁纸</span>`;
+      $("#quick-pause-btn").disabled = true;
+      return;
+    }
+
+    $("#quick-pause-btn").disabled = false;
+    $("#quick-pause-btn").textContent = state.diagnostics?.manual_paused ? "恢复播放" : "暂停播放";
+
+    displays.forEach((snap) => {
+      const d = snap.display;
+      const wpItem = findLocalByPath(snap.desired_wallpaper?.path);
+      const chip = document.createElement("button");
+      chip.className = `mon-chip${active && d.id === active.display.id ? " active" : ""}`;
+      chip.innerHTML = `
+        <div class="mon-thumb">${wpItem ? buildLocalMediaPreviewHtml(wpItem) : ""}</div>
+        <span class="mon-meta">
+          <span class="mon-name">屏幕 #${d.display_index} · ${escapeHtml(d.name)}</span>
+          <span class="mon-sub tabular">${d.bounds.width}×${d.bounds.height} · ${getMonitorStatusLabel(snap)}</span>
+        </span>
+      `;
+      chip.addEventListener("click", () => {
+        state.selectedDisplayId = d.id;
+        syncDraftFromSelectedDisplay();
+        renderAll();
+      });
+      host.appendChild(chip);
+    });
+  }
+
+  function renderLibraryView() {
+    const lib = getLibrary();
+    $("#nav-library-count").textContent = String(lib.length);
+    $("#ext-playlist-count").textContent = String(lib.length);
+
+    const grid = $("#library-grid");
+    const empty = $("#library-empty-state");
+    const activeDisp = getSelectedDisplay();
+    const activePath = activeDisp?.desired_wallpaper?.path || null;
+
+    if (lib.length === 0) {
+      grid.innerHTML = "";
+      empty.classList.add("visible");
+      return;
+    }
+    empty.classList.remove("visible");
+
+    const q = state.libraryQuery.trim().toLowerCase();
+    const items = lib.filter((w) => {
+      if (state.libraryFilter !== "all" && w.kind !== state.libraryFilter) return false;
+      if (q && !w.title.toLowerCase().includes(q) && !(w.source_name || "").toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+
+    if (items.length === 0) {
+      grid.innerHTML = `<div style="grid-column:1/-1;padding:42px 0;text-align:center;color:var(--text-secondary);">没有匹配“${escapeHtml(q)}”的本地壁纸</div>`;
+      return;
+    }
+
+    grid.innerHTML = "";
+    items.forEach((wp) => {
+      const isApplied = activePath && activePath === wp.path;
+      const card = document.createElement("article");
+      card.className = `wp-card${isApplied ? " applied" : ""}`;
+      card.tabIndex = 0;
+      const targetIdx = activeDisp ? activeDisp.display.display_index : 1;
+      card.innerHTML = `
+        ${buildLocalMediaPreviewHtml(wp)}
+        <div class="wp-scrim">
+          <div class="wp-top-row">
+            <span class="wp-tag">${escapeHtml(wp.resolution || "高清")} · ${wp.kind === "video" ? "动态" : "静态"}</span>
+            ${isApplied ? `<span class="wp-active-mark" title="当前屏幕使用中">✓</span>` : ""}
+          </div>
+          <div class="wp-bottom-row">
+            <div class="wp-info">
+              <div class="wp-title">${escapeHtml(wp.title)}</div>
+              <div class="wp-sub tabular">${escapeHtml(wp.fps_label || "")} · ${formatMb(wp.size_bytes)}</div>
+            </div>
+            <button class="wp-apply-btn${isApplied ? " always-show subtle-glass" : ""}" data-apply-wp="${escapeHtml(wp.id)}">
+              ${isApplied ? "使用中" : `应用到 #${targetIdx}`}
+            </button>
+          </div>
+        </div>
+      `;
+
+      card.addEventListener("click", (e) => {
+        if (e.target.closest("[data-apply-wp]")) return;
+        openDrawer(wp.id);
+      });
+      card.addEventListener("keydown", (e) => {
+        if ((e.key === "Enter" || e.key === " ") && !e.target.closest("button")) {
+          e.preventDefault();
+          openDrawer(wp.id);
+        }
+      });
+
+      card.querySelector("[data-apply-wp]").addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (!activeDisp) {
+          showToast("请先启动后台守护进程");
+          return;
+        }
+        applyWallpaperToDisplay(wp.id, activeDisp.display.id, e.currentTarget);
+      });
+
+      grid.appendChild(card);
+    });
+  }
+
+  async function applyWallpaperToDisplay(wpId, displayId, btnEl) {
+    if (!state.daemonOnline) {
+      showToast("后台守护未运行，请先点击顶部“一键启动后台”");
+      return;
+    }
+    const prevText = btnEl ? btnEl.textContent : "";
+    if (btnEl) btnEl.textContent = "切换中...";
+    try {
+      const res = await invoke("apply_wallpaper", {
+        display_id: displayId,
+        wallpaper_id: wpId,
+        scale_mode: state.draftScale,
+        volume_percent: state.draftVolume,
+      });
+      if (res?.diagnostics) {
+        state.diagnostics = res.diagnostics;
+        state.daemonOnline = true;
+      }
+      renderAll();
+      if (state.inspectorWpId) renderDrawerContent();
+      const wp = findLocalById(wpId);
+      showToast(`已应用「${wp ? wp.title : "壁纸"}」`);
+    } catch (err) {
+      if (btnEl) btnEl.textContent = prevText;
+      showToast(`应用壁纸失败：${err.message}`);
+    }
+  }
+
+  // ==================== Inspector Drawer ====================
+  function syncDraftFromSelectedDisplay() {
+    const disp = getSelectedDisplay();
+    if (!disp || !disp.desired_wallpaper) return;
+    state.draftScale = disp.desired_wallpaper.scale_mode || "Fill";
+    state.draftVolume =
+      disp.desired_wallpaper.kind?.type === "video"
+        ? disp.desired_wallpaper.kind.volume_percent || 0
+        : 0;
+  }
+
+  function renderDrawerContent() {
+    const wp = findLocalById(state.inspectorWpId);
+    if (!wp) return;
+    const activeDisp = getSelectedDisplay();
+
+    $("#drawer-title").textContent = wp.title;
+    $("#drawer-preview-box").innerHTML = buildLocalMediaPreviewHtml(wp);
+    $("#drawer-res").textContent = wp.resolution || "—";
+    $("#drawer-fps").textContent = wp.fps_label || (wp.kind === "video" ? "动态视频" : "静态图片");
+    $("#drawer-size").textContent = formatMb(wp.size_bytes);
+
+    const monList = $("#drawer-mon-list");
+    monList.innerHTML = "";
+    const displays = getDisplays();
+    if (displays.length === 0) {
+      monList.innerHTML = `<div style="font-size:12.5px;color:var(--text-secondary);">未检测到在线后台守护，请先启动 dozewalld</div>`;
+    } else {
+      displays.forEach((snap) => {
+        const d = snap.display;
+        const isCurrent = snap.desired_wallpaper?.path === wp.path;
+        const row = document.createElement("div");
+        row.className = "drawer-mon-row";
+        row.innerHTML = `
+          <div>
+            <div class="drawer-mon-name">屏幕 #${d.display_index} · ${escapeHtml(d.name)}</div>
+            <div class="drawer-mon-res">${d.bounds.width}×${d.bounds.height}${d.is_primary ? " · 主屏" : ""}</div>
+          </div>
+          ${
+            isCurrent
+              ? `<span class="inline-pill ok">当前使用中</span>`
+              : `<button class="btn btn-primary" style="height:28px;padding:0 11px;font-size:12px;" data-d-apply="${escapeHtml(d.id)}">设为壁纸</button>`
+          }
+        `;
+        const applyBtn = row.querySelector("[data-d-apply]");
+        if (applyBtn) {
+          applyBtn.addEventListener("click", () => applyWallpaperToDisplay(wp.id, d.id, applyBtn));
+        }
+        monList.appendChild(row);
+      });
+    }
+
+    $("#drawer-scope-title").textContent = activeDisp
+      ? `当前屏参数（仅作用于屏幕 #${activeDisp.display.display_index} · ${activeDisp.display.name}）`
+      : "播放参数";
+    $("#drawer-vol-field").style.display = wp.kind === "video" ? "block" : "none";
+    $("#drawer-vol-slider").value = String(state.draftVolume);
+    $("#drawer-vol-text").textContent =
+      state.draftVolume === 0 ? "0%（静音零拷贝）" : `${state.draftVolume}%`;
+    $$("#drawer-scale-seg .seg-btn").forEach((b) =>
+      b.classList.toggle("active", b.dataset.dscale === state.draftScale)
+    );
+  }
+
+  function openDrawer(wpId) {
+    if (!findLocalById(wpId)) return;
+    state.inspectorWpId = wpId;
+    syncDraftFromSelectedDisplay();
+    renderDrawerContent();
+    $("#drawer-backdrop").classList.add("open");
+    $("#inspector-drawer").classList.add("open");
+  }
+
+  function closeDrawer() {
+    state.inspectorWpId = null;
+    $("#drawer-backdrop").classList.remove("open");
+    $("#inspector-drawer").classList.remove("open");
+  }
+
+  // ==================== Discover (Dynamic Sources) ====================
+  async function loadDiscoverCatalog() {
+    state.discoverLoading = true;
+    renderDiscoverView();
+    try {
+      const catalog = await invoke("fetch_discover", {
+        source_id: state.discoverSource,
+        query: state.discoverQuery.trim() || null,
+      });
+      state.discoverItems = catalog?.items || [];
+      state.discoverSummaries = catalog?.summaries || [];
+      state.discoverLoadedOnce = true;
+    } catch (err) {
+      showToast(`拉取动态壁纸源失败：${err.message}`);
+    } finally {
+      state.discoverLoading = false;
+      renderDiscoverView();
+      renderExtensionsView();
+    }
+  }
+
+  function renderDiscoverView() {
+    const sources = state.config?.sources || [];
+    const enabledSources = sources.filter((s) => s.enabled);
+    $("#nav-sources-count").textContent = `${enabledSources.length} 源`;
+
+    const chips = $("#discover-source-chips");
+    chips.innerHTML = "";
+
+    const allChip = document.createElement("button");
+    allChip.className = `chip${state.discoverSource === "all" ? " active" : ""}`;
+    allChip.textContent = "全部已启用源";
+    allChip.addEventListener("click", () => {
+      state.discoverSource = "all";
+      loadDiscoverCatalog();
+    });
+    chips.appendChild(allChip);
+
+    enabledSources.forEach((src) => {
+      const summary = state.discoverSummaries.find((s) => s.source_id === src.id);
+      const isBad = summary?.health?.status === "unreachable";
+      const c = document.createElement("button");
+      c.className = `chip${state.discoverSource === src.id ? " active" : ""}`;
+      c.innerHTML = `${isBad ? `<span class="chip-dot" title="连接异常"></span>` : ""}<span>${escapeHtml(src.name)}</span>`;
+      c.addEventListener("click", () => {
+        state.discoverSource = src.id;
+        loadDiscoverCatalog();
+      });
+      chips.appendChild(c);
+    });
+
+    const unreachableList = state.discoverSummaries.filter((s) => s.health?.status === "unreachable");
+    const focusedUnreachable =
+      state.discoverSource === "all"
+        ? unreachableList[0]
+        : unreachableList.find((s) => s.source_id === state.discoverSource);
+
+    const errStrip = $("#source-error-strip");
+    if (focusedUnreachable) {
+      $("#source-error-text").textContent = `动态源「${focusedUnreachable.source_name}」拉取失败（${focusedUnreachable.health.reason}），本地壁纸与其余源不受影响。`;
+      errStrip.classList.add("visible");
+    } else {
+      errStrip.classList.remove("visible");
+    }
+
+    const grid = $("#discover-grid");
+    if (state.discoverLoading) {
+      grid.innerHTML = `<div style="grid-column:1/-1;padding:48px 0;text-align:center;color:var(--text-secondary);">正在从已启用的动态源拉取高清壁纸清单...</div>`;
+      return;
+    }
+
+    const filtered = state.discoverItems.filter(
+      (item) => state.discoverCat === "all" || item.category === state.discoverCat
+    );
+
+    grid.innerHTML = "";
+    if (filtered.length === 0) {
+      if (!focusedUnreachable) {
+        grid.innerHTML = `<div style="grid-column:1/-1;padding:48px 0;text-align:center;color:var(--text-secondary);">当前筛选条件下暂无壁纸，可点右上角「刷新源」或到「壁纸源与扩展」添加自定义 JSON 源。</div>`;
+      }
+      return;
+    }
+
+    const lib = getLibrary();
+    filtered.forEach((item) => {
+      const localMatch = lib.find((w) => w.remote_item_id === item.id);
+      const progress = state.downloadProgress.get(item.id) || 0;
+      const isDownloading = progress > 0 && progress < 100;
+      const card = document.createElement("article");
+      card.className = "wp-card";
+      card.innerHTML = `
+        <img src="${escapeHtml(item.thumbnail_url)}" alt="${escapeHtml(item.title)}" loading="lazy" />
+        <div class="wp-scrim clean-top">
+          <div class="wp-bottom-row">
+            <div class="wp-info">
+              <div class="wp-title">${escapeHtml(item.title)}</div>
+              <div class="wp-sub tabular">${escapeHtml(item.resolution)} · ${formatMb(item.size_bytes)} · ${escapeHtml(item.source_name)}</div>
+            </div>
+            <button class="wp-apply-btn always-show${localMatch ? " subtle-glass" : ""}" data-dl-btn="${escapeHtml(item.id)}">
+              ${isDownloading ? `下载 ${progress}%` : localMatch ? "已入库 · 应用" : "下载并应用"}
+            </button>
+          </div>
+        </div>
+        ${isDownloading ? `<div class="wp-progress-bar"><div class="wp-progress-fill" style="width:${progress}%"></div></div>` : ""}
+      `;
+
+      card.querySelector("[data-dl-btn]").addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (localMatch) {
+          const disp = getSelectedDisplay();
+          if (disp) {
+            applyWallpaperToDisplay(localMatch.id, disp.display.id, e.currentTarget);
+          } else {
+            showToast("该壁纸已入库，启动后台后即可一键应用");
+          }
+          return;
+        }
+        startRemoteDownload(item);
+      });
+      grid.appendChild(card);
+    });
+  }
+
+  async function startRemoteDownload(item) {
+    if (state.downloadProgress.has(item.id)) return;
+    state.downloadProgress.set(item.id, 5);
+    renderDiscoverView();
+    const disp = getSelectedDisplay();
+    try {
+      const res = await invoke("download_and_apply", {
+        item,
+        display_id: disp ? disp.display.id : null,
+        scale_mode: state.draftScale,
+      });
+      if (res?.config) state.config = res.config;
+      if (typeof res?.cache_bytes === "number") state.cacheBytes = res.cache_bytes;
+      if (res?.diagnostics) state.diagnostics = res.diagnostics;
+      showToast(`已下载入库${disp ? "并应用" : ""}「${item.title}」`);
+    } catch (err) {
+      showToast(`下载失败：${err.message}`);
+    } finally {
+      state.downloadProgress.delete(item.id);
+      renderAll();
+    }
+  }
+
+  // ==================== Displays View ====================
+  function renderDisplaysView() {
+    const stage = $("#topology-stage");
+    stage.innerHTML = "";
+    const displays = getDisplays();
+    const active = getSelectedDisplay();
+
+    if (displays.length === 0) {
+      stage.innerHTML = `<div style="padding:18px 0;color:var(--text-secondary);">未检测到已连接的后台守护，请先点击顶部「一键启动后台」。</div>`;
+      $("#selected-display-heading").textContent = "未连接显示器";
+      $("#disp-hw-id").textContent = "启动后台后将自动读取每块显示器的物理硬件身份";
+      $("#disp-state-pill").textContent = "未连接";
+      $("#disp-state-pill").className = "inline-pill";
+      return;
+    }
+
+    displays.forEach((snap) => {
+      const d = snap.display;
+      const wpItem = findLocalByPath(snap.desired_wallpaper?.path);
+      const ratio = d.bounds.width > 0 && d.bounds.height > 0 ? d.bounds.width / d.bounds.height : 16 / 9;
+      const wPx = d.is_primary ? 228 : 204;
+      const hPx = Math.round(wPx / ratio);
+      const el = document.createElement("div");
+      el.className = `topo-screen${active && d.id === active.display.id ? " active" : ""}`;
+      el.innerHTML = `
+        <div class="topo-monitor-unit">
+          <div class="topo-bezel" style="width:${wPx}px;height:${hPx}px;">
+            ${wpItem ? buildLocalMediaPreviewHtml(wpItem) : ""}
+            <span class="topo-badge">屏幕 #${d.display_index}${d.is_primary ? " · 主屏" : ""}</span>
+          </div>
+          <div class="topo-stand-neck"></div>
+          <div class="topo-stand-foot"></div>
+        </div>
+        <div class="topo-label">${escapeHtml(d.name)}</div>
+        <div class="topo-res">${d.bounds.width}×${d.bounds.height} · ${getMonitorStatusLabel(snap)}</div>
+      `;
+      el.addEventListener("click", () => {
+        state.selectedDisplayId = d.id;
+        syncDraftFromSelectedDisplay();
+        renderAll();
+      });
+      stage.appendChild(el);
+    });
+
+    if (!active) return;
+    const d = active.display;
+    const statusText = getMonitorStatusLabel(active);
+    $("#selected-display-heading").textContent = `当前选中：屏幕 #${d.display_index} · ${d.name}（${d.bounds.width}×${d.bounds.height}）`;
+    $("#disp-hw-id").textContent = `${d.identity_reliable ? "物理硬件稳定绑定" : "降级显示标识"} · ${d.id}`;
+
+    const pill = $("#disp-state-pill");
+    pill.textContent = `${statusText} · 已绑定`;
+    pill.className = `inline-pill ${statusText === "深度休眠" || statusText.includes("暂停") ? "warn" : "ok"}`;
+
+    const currentScale = active.desired_wallpaper?.scale_mode || state.draftScale;
+    $$("#disp-scale-seg .seg-btn").forEach((b) =>
+      b.classList.toggle("active", b.dataset.scale === currentScale)
+    );
+
+    const isVideo = active.desired_wallpaper?.kind?.type === "video";
+    const vol = isVideo ? active.desired_wallpaper.kind.volume_percent || 0 : 0;
+    $("#disp-volume-slider").disabled = !isVideo;
+    $("#disp-volume-slider").value = String(vol);
+    $("#disp-volume-val").textContent = isVideo ? `${vol}%` : "—";
+    $("#disp-volume-hint").textContent = !isVideo
+      ? "当前屏幕未播放视频壁纸，无需音频输出"
+      : vol === 0
+      ? "静音模式下自动启用低占用零拷贝直出引擎"
+      : `当前音量 ${vol}%，自动切换为音画同步引擎`;
+  }
+
+  // ==================== Power & Live Health View ====================
+  function renderPowerView() {
+    const diag = state.diagnostics;
+    const policy = state.config?.power_policy || {
+      pause_when_occluded: true,
+      release_vram_on_fullscreen_game: true,
+      pause_on_battery_saver: true,
+    };
+
+    $("#policy-occluded").checked = Boolean(policy.pause_when_occluded);
+    $("#policy-game").checked = Boolean(policy.release_vram_on_fullscreen_game);
+    $("#policy-battery").checked = Boolean(policy.pause_on_battery_saver);
+
+    if (!state.daemonOnline || !diag) {
+      $("#m-daemon-ram").textContent = "0.0 MB";
+      $("#m-worker-ram").textContent = "0.0 MB";
+      $("#m-local-vram").textContent = "0.0 MB";
+      $("#m-shared-vram").textContent = "0.0 MB";
+      $("#m-daemon-note").textContent = "后台守护未运行";
+      $("#m-worker-note").textContent = "未运行";
+      $("#sleep-log-list").innerHTML = `<div class="event-row"><span class="event-msg" style="color:var(--text-secondary);">启动后台守护后，这里会实时记录遮挡暂停、游戏显存释放与唤醒恢复日志。</span></div>`;
+      return;
+    }
+
+    const daemonBytes = diag.daemon_private_working_set_bytes ?? diag.daemon_working_set_bytes;
+    $("#m-daemon-ram").textContent = formatMb(daemonBytes);
+    $("#m-daemon-note").textContent = diag.desktop_mode_label || "常驻零 3D 驱动";
+
+    const vms = diag.video_metrics || [];
+    if (vms.length === 0) {
+      $("#m-worker-ram").textContent = "0.0 MB";
+      $("#m-worker-ram").className = "health-value good";
+      $("#m-worker-note").textContent = "无活跃解码子进程";
+      $("#m-local-vram").textContent = "0.0 MB";
+      $("#m-local-vram").className = "health-value good";
+      $("#m-shared-vram").textContent = "0.0 MB";
+      $("#m-shared-vram").className = "health-value good";
+      $("#m-gpu-note").textContent = "显存已完全归还系统";
+    } else {
+      const workerRam = vms.reduce(
+        (acc, m) => acc + (m.worker_private_working_set_bytes ?? m.worker_working_set_bytes ?? 0),
+        0
+      );
+      const localVram = vms.reduce((acc, m) => acc + (m.gpu_local_usage_bytes ?? 0), 0);
+      const sharedVram = vms.reduce((acc, m) => acc + (m.gpu_non_local_usage_bytes ?? 0), 0);
+      const first = vms[0];
+      $("#m-worker-ram").textContent = formatMb(workerRam);
+      $("#m-worker-ram").className = "health-value";
+      $("#m-worker-note").textContent = first.worker_pid
+        ? `PID ${first.worker_pid} · ${vms.length} 路硬解`
+        : `${vms.length} 路硬解中`;
+      $("#m-local-vram").textContent = formatMb(localVram);
+      $("#m-local-vram").className = "health-value";
+      $("#m-shared-vram").textContent = formatMb(sharedVram);
+      $("#m-shared-vram").className = "health-value";
+      $("#m-gpu-note").textContent = first.gpu_name || first.engine_label;
+    }
+
+    const events = diag.recent_events || [];
+    if (events.length === 0) {
+      $("#sleep-log-list").innerHTML = `<div class="event-row"><span class="event-msg" style="color:var(--text-secondary);">暂无运行状态切换记录</span></div>`;
+    } else {
+      $("#sleep-log-list").innerHTML = events
+        .map(
+          (ev) => `
+          <div class="event-row">
+            <span class="event-time">${escapeHtml(ev.time)}</span>
+            <span class="event-dot ${escapeHtml(ev.tone || "blue")}"></span>
+            <span class="event-msg">${escapeHtml(ev.message)}</span>
+            <span class="event-metric">${escapeHtml(ev.metric || "")}</span>
+          </div>`
+        )
+        .join("");
+    }
+  }
+
+  // ==================== Extensions & Dynamic Sources ====================
+  function renderExtensionsView() {
+    const sources = state.config?.sources || [];
+    const srcList = $("#source-registry-list");
+    srcList.innerHTML = "";
+
+    sources.forEach((src) => {
+      const summary = state.discoverSummaries.find((s) => s.source_id === src.id);
+      const isBad = summary?.health?.status === "unreachable";
+      const itemCount =
+        summary?.health?.status === "healthy" ? summary.health.item_count : null;
+      const kindLabel = src.kind === "wallhaven" ? "公开适配器" : "JSON 清单";
+
+      const row = document.createElement("div");
+      row.className = "plate-row";
+      row.innerHTML = `
+        <div class="row-text">
+          <div class="row-title">
+            <span>${escapeHtml(src.name)}</span>
+            <span class="inline-pill">${kindLabel}</span>
+            ${isBad ? `<span class="inline-pill err">连接异常</span>` : ""}
+          </div>
+          <div class="row-desc tabular">${escapeHtml(src.url)}${
+        isBad
+          ? ` · ${escapeHtml(summary.health.reason)}`
+          : itemCount != null
+          ? ` · ${itemCount} 份可用`
+          : ""
+      }</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:14px;">
+          ${isBad ? `<button class="btn btn-soft" data-retry-src="${escapeHtml(src.id)}" style="height:28px;padding:0 10px;font-size:12px;">重试</button>` : ""}
+          ${!src.builtin ? `<button class="btn btn-ghost" data-del-src="${escapeHtml(src.id)}" style="height:28px;padding:0 8px;color:var(--red);">移除</button>` : ""}
+          <label class="switch">
+            <input type="checkbox" ${src.enabled ? "checked" : ""} data-toggle-src="${escapeHtml(src.id)}" />
+            <span class="slider"></span>
+          </label>
+        </div>
+      `;
+
+      row.querySelector("[data-toggle-src]").addEventListener("change", async (e) => {
+        try {
+          const res = await invoke("toggle_source", { id: src.id, enabled: e.target.checked });
+          if (res?.config) state.config = res.config;
+          state.discoverLoadedOnce = false;
+          renderDiscoverView();
+          showToast(`${src.name} 已${e.target.checked ? "启用" : "停用"}`);
+        } catch (err) {
+          showToast(`更新源开关失败：${err.message}`);
+        }
+      });
+
+      const retryBtn = row.querySelector("[data-retry-src]");
+      if (retryBtn) {
+        retryBtn.addEventListener("click", () => {
+          state.discoverSource = src.id;
+          loadDiscoverCatalog();
+          showToast(`正在重试连接「${src.name}」...`);
+        });
+      }
+
+      const delBtn = row.querySelector("[data-del-src]");
+      if (delBtn) {
+        delBtn.addEventListener("click", async () => {
+          try {
+            const res = await invoke("remove_source", { id: src.id });
+            if (res?.config) state.config = res.config;
+            if (state.discoverSource === src.id) state.discoverSource = "all";
+            state.discoverLoadedOnce = false;
+            renderAll();
+            showToast(`已移除动态源「${src.name}」`);
+          } catch (err) {
+            showToast(`移除源失败：${err.message}`);
+          }
+        });
+      }
+
+      srcList.appendChild(row);
+    });
+
+    const ext = state.config?.extensions || {};
+    $("#nav-ext-playlist").style.display = ext.playlist_enabled ? "flex" : "none";
+    if (!ext.playlist_enabled && state.activeView === "ext-playlist") {
+      switchView("extensions");
+    }
+    $("#playlist-shuffle-toggle").checked = Boolean(ext.playlist_shuffle);
+    $$("#playlist-interval-seg .seg-btn").forEach((b) =>
+      b.classList.toggle("active", Number(b.dataset.iv) === (ext.playlist_interval_minutes || 30))
+    );
+
+    const modules = [
+      {
+        key: "playlist_enabled",
+        name: "定时轮播换壁纸",
+        desc: "按 15 分钟、1 小时或每天自动切换本地库壁纸，开启后侧栏出现专属入口（桌面休眠期间自动跳过）",
+        ready: true,
+      },
+      {
+        key: "hotkeys_enabled",
+        name: "全局快捷键控制",
+        desc: "规划扩展位：自定义组合键快速暂停壁纸、切换下一张或临时露出桌面",
+        ready: false,
+      },
+      {
+        key: "daynight_enabled",
+        name: "日出日落自动切换深浅壁纸",
+        desc: "规划扩展位：跟随系统深浅外观或当地时间自动切换日间与夜间壁纸",
+        ready: false,
+      },
+      {
+        key: "sync_enabled",
+        name: "壁纸源与偏好备份同步",
+        desc: "规划扩展位：将自定义源地址与省电规则备份至同步盘或 WebDAV",
+        ready: false,
+      },
+    ];
+
+    const extList = $("#extension-modules-list");
+    extList.innerHTML = "";
+    modules.forEach((m) => {
+      const row = document.createElement("div");
+      row.className = "plate-row";
+      row.innerHTML = `
+        <div class="row-text">
+          <div class="row-title">
+            <span>${m.name}</span>
+            ${!m.ready ? `<span class="inline-pill">后续版本</span>` : ""}
+          </div>
+          <div class="row-desc">${m.desc}</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" ${ext[m.key] ? "checked" : ""} ${!m.ready ? "disabled" : ""} data-ext-key="${m.key}" />
+          <span class="slider"></span>
+        </label>
+      `;
+      const input = row.querySelector("[data-ext-key]");
+      input.addEventListener("change", async (e) => {
+        const nextExt = { ...state.config.extensions, [m.key]: e.target.checked };
+        try {
+          const res = await invoke("update_extensions", nextExt);
+          if (res?.config) state.config = res.config;
+          renderExtensionsView();
+          showToast(`扩展「${m.name}」已${e.target.checked ? "启用并挂载" : "停用并卸载"}`);
+        } catch (err) {
+          showToast(`更新扩展失败：${err.message}`);
+        }
+      });
+      extList.appendChild(row);
+    });
+  }
+
+  function renderGeneralView() {
+    if (!state.config) return;
+    $("#app-version").textContent = `v${state.version}`;
+    $("#autostart-toggle").checked = Boolean(state.config.autostart_enabled);
+    $("#tray-icon-toggle").checked = state.config.ui?.show_tray_icon !== false;
+    $("#cache-desc").textContent = `${state.cacheDirDisplay} · 已用 ${formatMb(state.cacheBytes)}`;
+    applyThemeVisual(state.config.ui?.theme, state.config.ui?.accent);
+  }
+
+  function renderAll() {
+    renderDaemonChrome();
+    renderMonitorStrip();
+    renderLibraryView();
+    renderDiscoverView();
+    renderDisplaysView();
+    renderPowerView();
+    renderExtensionsView();
+    renderGeneralView();
+  }
+
+  // ==================== Actions & Event Bindings ====================
+  async function refreshDaemonState() {
+    try {
+      const res = await invoke("refresh_daemon");
+      state.daemonOnline = Boolean(res?.daemon_online);
+      state.diagnostics = res?.diagnostics || null;
+      syncDraftFromSelectedDisplay();
+      renderAll();
+    } catch {
+      state.daemonOnline = false;
+      state.diagnostics = null;
+      renderAll();
+    }
+  }
+
+  async function importFiles() {
+    try {
+      const res = await invoke("import_local_files");
+      if (res?.config) state.config = res.config;
+      renderAll();
+      if (res?.added > 0) {
+        showToast(`已导入 ${res.added} 份本地壁纸`);
+      }
+    } catch (err) {
+      showToast(`导入壁纸失败：${err.message}`);
+    }
+  }
+
+  $("#import-local-btn").addEventListener("click", importFiles);
+  $("#empty-import-btn").addEventListener("click", importFiles);
+  $("#empty-go-discover").addEventListener("click", () => switchView("discover"));
+  $("#quick-open-displays").addEventListener("click", () => switchView("displays"));
+  $("#jump-add-source").addEventListener("click", () => switchView("extensions"));
+
+  $("#library-search").addEventListener("input", (e) => {
+    state.libraryQuery = e.target.value;
+    renderLibraryView();
+  });
+
+  $$("[data-lib-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.libraryFilter = btn.dataset.libFilter;
+      $$("[data-lib-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+      renderLibraryView();
+    });
+  });
+
+  $("#quick-pause-btn").addEventListener("click", async () => {
+    const nextPaused = !state.diagnostics?.manual_paused;
+    try {
+      const res = await invoke("set_manual_pause", { paused: nextPaused });
+      if (res?.diagnostics) state.diagnostics = res.diagnostics;
+      renderAll();
+      showToast(nextPaused ? "已暂停动态壁纸（解码 0%）" : "已恢复动态壁纸播放");
+    } catch (err) {
+      showToast(`切换暂停失败：${err.message}`);
+    }
+  });
+
+  $("#wake-daemon-btn").addEventListener("click", async () => {
+    const btn = $("#wake-daemon-btn");
+    btn.disabled = true;
+    btn.textContent = "正在启动...";
+    try {
+      const res = await invoke("start_daemon");
+      state.daemonOnline = Boolean(res?.daemon_online);
+      state.diagnostics = res?.diagnostics || null;
+      renderAll();
+      showToast("后台守护进程 dozewalld 已就绪");
+    } catch (err) {
+      showToast(`启动后台失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "一键启动后台";
+    }
+  });
+
+  $("#daemon-status-btn").addEventListener("click", async () => {
+    if (!state.daemonOnline) {
+      $("#wake-daemon-btn").click();
+      return;
+    }
+    await refreshDaemonState();
+    showToast("已刷新后台运行状态");
+  });
+
+  // Discover controls
+  $("#discover-refresh-btn").addEventListener("click", loadDiscoverCatalog);
+  $("#retry-source-btn").addEventListener("click", loadDiscoverCatalog);
+  $("#discover-search").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      state.discoverQuery = e.target.value;
+      loadDiscoverCatalog();
+    }
+  });
+  $$("#discover-cat-tabs .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.discoverCat = btn.dataset.cat;
+      $$("#discover-cat-tabs .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      renderDiscoverView();
+    });
+  });
+
+  // Drawer controls
+  $("#drawer-close").addEventListener("click", closeDrawer);
+  $("#drawer-backdrop").addEventListener("click", closeDrawer);
+  $("#drawer-reveal-btn").addEventListener("click", async () => {
+    if (!state.inspectorWpId) return;
+    try {
+      await invoke("reveal_local_wallpaper", { id: state.inspectorWpId });
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  $("#drawer-remove-btn").addEventListener("click", async () => {
+    if (!state.inspectorWpId) return;
+    const wp = findLocalById(state.inspectorWpId);
+    try {
+      const res = await invoke("remove_local_wallpaper", { id: state.inspectorWpId });
+      if (res?.config) state.config = res.config;
+      if (res?.diagnostics) state.diagnostics = res.diagnostics;
+      closeDrawer();
+      renderAll();
+      showToast(`已从本地壁纸库移除「${wp ? wp.title : "壁纸"}」`);
+    } catch (err) {
+      showToast(`移除失败：${err.message}`);
+    }
+  });
+
+  $$("#drawer-scale-seg .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.draftScale = btn.dataset.dscale;
+      $$("#drawer-scale-seg .seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      const disp = getSelectedDisplay();
+      const wp = findLocalById(state.inspectorWpId);
+      if (disp && wp && disp.desired_wallpaper?.path === wp.path) {
+        applyWallpaperToDisplay(wp.id, disp.display.id);
+      }
+    });
+  });
+
+  $("#drawer-vol-slider").addEventListener("input", (e) => {
+    state.draftVolume = Number(e.target.value);
+    $("#drawer-vol-text").textContent =
+      state.draftVolume === 0 ? "0%（静音零拷贝）" : `${state.draftVolume}%`;
+  });
+  $("#drawer-vol-slider").addEventListener("change", () => {
+    const disp = getSelectedDisplay();
+    const wp = findLocalById(state.inspectorWpId);
+    if (disp && wp && disp.desired_wallpaper?.path === wp.path) {
+      applyWallpaperToDisplay(wp.id, disp.display.id);
+    }
+  });
+
+  // Displays view controls
+  $$("#disp-scale-seg .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const disp = getSelectedDisplay();
+      if (!disp || !disp.desired_wallpaper) {
+        showToast("当前屏幕尚未分配壁纸");
+        return;
+      }
+      state.draftScale = btn.dataset.scale;
+      const wp = findLocalByPath(disp.desired_wallpaper.path);
+      if (wp) {
+        await applyWallpaperToDisplay(wp.id, disp.display.id);
+      } else {
+        await invoke("apply_wallpaper", {
+          display_id: disp.display.id,
+          path: disp.desired_wallpaper.path,
+          scale_mode: state.draftScale,
+          volume_percent: state.draftVolume,
+        });
+        await refreshDaemonState();
+      }
+    });
+  });
+
+  $("#disp-volume-slider").addEventListener("input", (e) => {
+    state.draftVolume = Number(e.target.value);
+    $("#disp-volume-val").textContent = `${state.draftVolume}%`;
+  });
+  $("#disp-volume-slider").addEventListener("change", async () => {
+    const disp = getSelectedDisplay();
+    if (!disp || !disp.desired_wallpaper) return;
+    await invoke("apply_wallpaper", {
+      display_id: disp.display.id,
+      path: disp.desired_wallpaper.path,
+      scale_mode: disp.desired_wallpaper.scale_mode || "Fill",
+      volume_percent: state.draftVolume,
+    });
+    await refreshDaemonState();
+    showToast(`屏幕 #${disp.display.display_index} 音量已更新`);
+  });
+
+  $("#clear-display-btn").addEventListener("click", async () => {
+    const disp = getSelectedDisplay();
+    if (!disp) return;
+    try {
+      const res = await invoke("clear_display_wallpaper", { display_id: disp.display.id });
+      if (res?.diagnostics) state.diagnostics = res.diagnostics;
+      renderAll();
+      showToast(`屏幕 #${disp.display.display_index} 已恢复系统默认壁纸`);
+    } catch (err) {
+      showToast(`清除壁纸失败：${err.message}`);
+    }
+  });
+
+  // Power controls
+  $("#refresh-power-btn").addEventListener("click", async () => {
+    await refreshDaemonState();
+    showToast("已刷新实时内存与显存占用");
+  });
+  $("#reattach-desktop-btn").addEventListener("click", async () => {
+    try {
+      await invoke("reattach_desktop");
+      await refreshDaemonState();
+      showToast("已重新校准桌面壁纸夹层");
+    } catch (err) {
+      showToast(`校准失败：${err.message}`);
+    }
+  });
+
+  async function submitPolicyUpdate() {
+    const policy = {
+      pause_when_occluded: $("#policy-occluded").checked,
+      release_vram_on_fullscreen_game: $("#policy-game").checked,
+      pause_on_battery_saver: $("#policy-battery").checked,
+    };
+    try {
+      const res = await invoke("update_power_policy", policy);
+      if (res?.config) state.config = res.config;
+      if (res?.diagnostics) state.diagnostics = res.diagnostics;
+      renderPowerView();
+      showToast("省电与游戏规则已实时生效");
+    } catch (err) {
+      showToast(`更新策略失败：${err.message}`);
+    }
+  }
+  $("#policy-occluded").addEventListener("change", submitPolicyUpdate);
+  $("#policy-game").addEventListener("change", submitPolicyUpdate);
+  $("#policy-battery").addEventListener("change", submitPolicyUpdate);
+
+  // Add custom JSON source form
+  $("#add-source-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = $("#new-source-name").value.trim();
+    const url = $("#new-source-url").value.trim();
+    if (!name || !url) return;
+    try {
+      const res = await invoke("add_source", { name, url, kind: "json_feed" });
+      if (res?.config) state.config = res.config;
+      $("#new-source-name").value = "";
+      $("#new-source-url").value = "";
+      state.discoverLoadedOnce = false;
+      renderAll();
+      showToast(`已接入动态壁纸源「${name}」`);
+    } catch (err) {
+      showToast(`添加动态源失败：${err.message}`);
+    }
+  });
+
+  // Playlist extension controls
+  $$("#playlist-interval-seg .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (!state.config) return;
+      const nextExt = {
+        ...state.config.extensions,
+        playlist_interval_minutes: Number(btn.dataset.iv),
+      };
+      try {
+        const res = await invoke("update_extensions", nextExt);
+        if (res?.config) state.config = res.config;
+        renderExtensionsView();
+        showToast(`定时轮播间隔已设为每 ${btn.textContent}`);
+      } catch (err) {
+        showToast(`保存轮播设置失败：${err.message}`);
+      }
+    });
+  });
+
+  $("#playlist-shuffle-toggle").addEventListener("change", async (e) => {
+    if (!state.config) return;
+    const nextExt = {
+      ...state.config.extensions,
+      playlist_shuffle: e.target.checked,
+    };
+    try {
+      const res = await invoke("update_extensions", nextExt);
+      if (res?.config) state.config = res.config;
+      showToast(e.target.checked ? "已开启随机顺序轮播" : "已切换为顺序轮播");
+    } catch (err) {
+      showToast(`保存轮播设置失败：${err.message}`);
+    }
+  });
+
+  // General & Appearance controls
+  $$("#theme-picker .theme-opt").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const choice = btn.dataset.themeChoice;
+      const label = choice === "system" ? "跟随系统" : choice === "dark" ? "深色" : "明亮";
+      saveUiPref({ theme: choice }, `已切换外观：${label}`);
+    });
+  });
+
+  $$("[data-quick-theme]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const choice = btn.dataset.quickTheme;
+      saveUiPref({ theme: choice }, `已切换外观：${choice === "dark" ? "深色" : "明亮"}`);
+    });
+  });
+
+  $$("#accent-picker .accent-dot").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      saveUiPref({ accent: btn.dataset.accentChoice }, `已切换强调色：${btn.getAttribute("aria-label")}`);
+    });
+  });
+
+  $("#autostart-toggle").addEventListener("change", async (e) => {
+    try {
+      const res = await invoke("set_autostart", { enabled: e.target.checked });
+      if (res?.config) state.config = res.config;
+      showToast(e.target.checked ? "已开启开机静默自启后台" : "已关闭开机自启");
+    } catch (err) {
+      e.target.checked = !e.target.checked;
+      showToast(`设置开机自启失败：${err.message}`);
+    }
+  });
+
+  $("#tray-icon-toggle").addEventListener("change", (e) => {
+    saveUiPref(
+      { show_tray_icon: e.target.checked },
+      e.target.checked ? "已恢复显示系统托盘图标" : "已隐藏系统托盘图标"
+    );
+  });
+
+  $("#clear-cache-btn").addEventListener("click", async () => {
+    try {
+      const res = await invoke("clear_cache");
+      state.cacheBytes = res?.cache_bytes || 0;
+      renderGeneralView();
+      showToast(`已清理 ${formatMb(res?.freed_bytes || 0)} 缩略图缓存`);
+    } catch (err) {
+      showToast(`清理缓存失败：${err.message}`);
+    }
+  });
+
+  // Periodic live health refresh while viewing Power tab
+  setInterval(() => {
+    if (state.activeView === "power" && state.daemonOnline) {
+      refreshDaemonState();
+    }
+  }, 2500);
+
+  // ==================== Bootstrap ====================
+  async function bootstrap() {
+    try {
+      const data = await invoke("bootstrap");
+      state.version = data.version || "0.4.0";
+      state.config = data.config;
+      state.cacheBytes = data.cache_bytes || 0;
+      state.cacheDirDisplay = data.cache_dir_display || "";
+      state.daemonOnline = Boolean(data.daemon_online);
+      state.diagnostics = data.diagnostics || null;
+      syncDraftFromSelectedDisplay();
+      renderAll();
+    } catch (err) {
+      showToast(`初始化管理界面失败：${err.message}`);
+    }
+  }
+
+  bootstrap();
+})();
