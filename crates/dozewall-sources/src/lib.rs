@@ -5,6 +5,7 @@
 //! - 单个壁纸源超时或损坏时严格局部隔离，绝不影响本地壁纸库及其他正常源；
 //! - 所有网络下载均执行协议白名单校验、文件名防穿越清洗与 `.part` 原子落盘。
 
+pub mod bing;
 pub mod downloader;
 pub mod json_feed;
 pub mod wallhaven;
@@ -154,10 +155,11 @@ impl Default for SourceRegistry {
 }
 
 impl SourceRegistry {
-    /// 创建包含全部内置协议适配器（通用公开 JSON 清单 + Wallhaven 公开接口）的注册中心。
+    /// 创建包含全部内置协议适配器（必应每日 4K + 通用公开 JSON 清单 + Wallhaven 公开接口）的注册中心。
     pub fn with_builtin_providers() -> Self {
         Self {
             providers: vec![
+                Box::new(bing::BingUhdProvider::new(DEFAULT_FEED_TIMEOUT)),
                 Box::new(json_feed::JsonFeedProvider::new(DEFAULT_FEED_TIMEOUT)),
                 Box::new(wallhaven::WallhavenProvider::new(DEFAULT_FEED_TIMEOUT)),
             ],

@@ -3,13 +3,14 @@ resolver = "2"
 members = [
     "crates/dozewall-core",
     "crates/dozewall-sources",
+    "crates/dozewall-updater",
     "crates/dozewall-platform-win",
     "apps/dozewalld",
     "apps/dozewall-ui",
 ]
 
 [workspace.package]
-version = "0.4.3"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.92"

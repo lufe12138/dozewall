@@ -26,10 +26,28 @@ jobs:
       - name: Build optimized release binaries
         run: cargo build --workspace --release --locked
 
-      - name: Assemble portable zip archive
+      - name: Assemble portable zip, Inno Setup installer, checksums, and update manifest
         shell: pwsh
         run: |
-          $stageDir = "dist/dozewall-windows-x86_64"
+          $ErrorActionPreference = "Stop"
+
+          $cargoToml = Get-Content "Cargo.toml" -Raw
+          if ($cargoToml -match 'version\s*=\s*"([^"]+)"') {
+            $appVersion = $Matches[1]
+          } else {
+            throw "Failed to read workspace version from Cargo.toml"
+          }
+
+          $tagName = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) {
+            $env:GITHUB_REF_NAME
+          } else {
+            "v$appVersion"
+          }
+          $repo = $env:GITHUB_REPOSITORY
+          if (-not $repo) { $repo = "lufe12138/dozewall" }
+
+          $stageDir = (Resolve-Path ".").Path + "\dist\dozewall-windows-x86_64"
+          $distDir = (Resolve-Path ".").Path + "\dist"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           Copy-Item "target/release/dozewalld.exe" -Destination $stageDir
           Copy-Item "target/release/dozewall-ui.exe" -Destination $stageDir
@@ -37,17 +55,85 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$stageDir/docs" | Out-Null
           Copy-Item "docs/ARCHITECTURE.md" -Destination "$stageDir/docs/"
           Copy-Item "docs/ARCHITECTURE_REVIEW.md" -Destination "$stageDir/docs/"
-          Compress-Archive -Path "$stageDir/*" -DestinationPath "dist/dozewall-windows-x86_64.zip" -Force
 
-      - name: Upload build artifact
+          # 1. Portable ZIP
+          $zipPath = "$distDir\dozewall-windows-x86_64.zip"
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+
+          # 2. Windows Installer via preinstalled Inno Setup 6 (iscc)
+          $isccCmd = Get-Command "iscc" -ErrorAction SilentlyContinue
+          if (-not $isccCmd) {
+            $fallbackIscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $fallbackIscc) {
+              $isccExe = $fallbackIscc
+            } else {
+              throw "Inno Setup compiler (iscc) not found on runner"
+            }
+          } else {
+            $isccExe = $isccCmd.Source
+          }
+
+          & $isccExe "/DAppVersion=$appVersion" "/DDistDir=$stageDir" "/DOutputDir=$distDir" "installer\dozewall.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
+          }
+
+          $installerPath = "$distDir\DozeWall-Setup-x86_64.exe"
+          if (-not (Test-Path $installerPath)) {
+            throw "Expected installer output not found: $installerPath"
+          }
+
+          # 3. SHA-256 Checksums
+          $installerHash = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $installerSize = (Get-Item $installerPath).Length
+          $zipSize = (Get-Item $zipPath).Length
+
+          $checksumLines = @(
+            "$installerHash  DozeWall-Setup-x86_64.exe"
+            "$zipHash  dozewall-windows-x86_64.zip"
+          )
+          [System.IO.File]::WriteAllText("$distDir\SHA256SUMS.txt", ($checksumLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+          # 4. Update Manifest (latest.json) for dozewall-updater
+          $releaseBase = "https://github.com/$repo/releases/download/$tagName"
+          $manifest = [ordered]@{
+            version = $appVersion
+            tag = $tagName
+            published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            notes = "DozeWall $tagName：包含安装向导、首次启动引导、必应每日 4K 官方源、高分屏自定义托盘浮窗与安全远程更新。"
+            release_url = "https://github.com/$repo/releases/tag/$tagName"
+            windows_x86_64 = [ordered]@{
+              installer_url = "$releaseBase/DozeWall-Setup-x86_64.exe"
+              installer_sha256 = $installerHash
+              installer_size_bytes = $installerSize
+              portable_url = "$releaseBase/dozewall-windows-x86_64.zip"
+              portable_sha256 = $zipHash
+              portable_size_bytes = $zipSize
+            }
+          }
+          $manifestJson = $manifest | ConvertTo-Json -Depth 4
+          [System.IO.File]::WriteAllText("$distDir\latest.json", $manifestJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
+
+          Write-Host "Built installer ($installerSize bytes, sha256=$installerHash) and zip ($zipSize bytes)"
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dozewall-windows-x86_64
-          path: dist/dozewall-windows-x86_64.zip
+          name: dozewall-windows-x86_64-release
+          path: |
+            dist/DozeWall-Setup-x86_64.exe
+            dist/dozewall-windows-x86_64.zip
+            dist/latest.json
+            dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/dozewall-windows-x86_64.zip
+          files: |
+            dist/DozeWall-Setup-x86_64.exe
+            dist/dozewall-windows-x86_64.zip
+            dist/latest.json
+            dist/SHA256SUMS.txt
           generate_release_notes: true

@@ -273,6 +273,9 @@ fn main() {
                     let _ = webview.evaluate_script(&script);
                 }
             }
+            Event::UserEvent(UiHostEvent::ExitApp) => {
+                *control_flow = ControlFlow::Exit;
+            }
             _ => {}
         }
     });

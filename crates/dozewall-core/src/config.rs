@@ -15,8 +15,13 @@ use crate::model::{DisplayId, PowerPolicy, WallpaperAsset};
 
 /// 当前配置文件结构版本号（便于未来无痛平滑迁移）。
 ///
-/// - v1 -> v2：修复 v0.4.0 首次生成默认配置时 `show_tray_icon` 误落盘为 `false` 的问题。
-pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+/// - v1 -> v2：修复 v0.4.0 首次生成默认配置时 `show_tray_icon` 误落盘为 `false` 的问题；
+/// - v2 -> v3：自动补充内置国内直连的「必应每日 4K 精选」官方源，并引入首次引导与远程更新偏好。
+pub const CONFIG_SCHEMA_VERSION: u32 = 3;
+
+/// 默认远程更新清单地址（指向 GitHub Releases 最新版自动生成的 `latest.json`）。
+pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
+    "https://github.com/lufe12138/dozewall/releases/latest/download/latest.json";
 
 /// 界面主题模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -95,6 +100,8 @@ pub enum WallpaperSourceKind {
     JsonFeed,
     /// Wallhaven 公开 REST API 适配器。
     Wallhaven,
+    /// 微软必应每日 4K 超清官方壁纸接口（免 API Key、国内直连）。
+    BingUhd,
 }
 
 /// 单个动态壁纸源订阅配置。
@@ -147,6 +154,34 @@ impl Default for ExtensionPreferences {
     }
 }
 
+/// 远程更新偏好设置（仅由按需打开的 `dozewall-ui` 读取与执行，常驻后台零网络占用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatePreferences {
+    /// 打开管理中心时按需顺手检查新版本（每 24 小时最多检查一次，关闭窗口零后台轮询）。
+    #[serde(default = "default_true")]
+    pub auto_check_on_open: bool,
+    /// 远程更新清单 `latest.json` 地址（默认 GitHub Releases，可替换为国内加速镜像地址）。
+    #[serde(default = "default_update_manifest_url")]
+    pub manifest_url: String,
+    /// 上次自动检查更新的 Unix 秒级时间戳。
+    #[serde(default)]
+    pub last_checked_unix_secs: u64,
+    /// 用户主动选择忽略的版本号（如 `"0.5.1"`）。
+    #[serde(default)]
+    pub skipped_version: Option<String>,
+}
+
+impl Default for UpdatePreferences {
+    fn default() -> Self {
+        Self {
+            auto_check_on_open: true,
+            manifest_url: default_update_manifest_url(),
+            last_checked_unix_secs: 0,
+            skipped_version: None,
+        }
+    }
+}
+
 /// DozeWall 持久化主配置（由 `dozewalld` 与 `dozewall-ui` 共享读写）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -164,6 +199,12 @@ pub struct AppConfig {
     /// 登录系统时是否静默自启后台守护。
     #[serde(default)]
     pub autostart_enabled: bool,
+    /// 用户是否已完成（或跳过）首次启动轻引导。
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    /// 远程更新检查偏好与镜像地址。
+    #[serde(default)]
+    pub updates: UpdatePreferences,
     /// 用户本地壁纸库索引。
     #[serde(default)]
     pub local_library: Vec<LocalWallpaperItem>,
@@ -183,6 +224,8 @@ impl Default for AppConfig {
             power_policy: PowerPolicy::default(),
             ui: UiPreferences::default(),
             autostart_enabled: false,
+            onboarding_completed: false,
+            updates: UpdatePreferences::default(),
             local_library: Vec::new(),
             sources: default_sources(),
             extensions: ExtensionPreferences::default(),
@@ -202,17 +245,37 @@ fn default_playlist_interval() -> u32 {
     30
 }
 
-/// 内置默认动态壁纸源（用户可自由开关，也可随时添加任意第三方公开 JSON 清单地址）。
-pub fn default_sources() -> Vec<WallpaperSourceConfig> {
-    vec![WallpaperSourceConfig {
-        id: "src-wallhaven".to_string(),
-        name: "Wallhaven 精选 16:9".to_string(),
-        kind: WallpaperSourceKind::Wallhaven,
-        url: "https://wallhaven.cc/api/v1/search?purity=100&sorting=toplist&ratios=16x9"
+fn default_update_manifest_url() -> String {
+    DEFAULT_UPDATE_MANIFEST_URL.to_string()
+}
+
+/// 构造内置「必应每日 4K 精选」官方动态壁纸源配置。
+pub fn builtin_bing_uhd_source() -> WallpaperSourceConfig {
+    WallpaperSourceConfig {
+        id: "src-bing-uhd".to_string(),
+        name: "必应每日 4K 精选".to_string(),
+        kind: WallpaperSourceKind::BingUhd,
+        url: "https://cn.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&uhd=1&mkt=zh-CN"
             .to_string(),
         enabled: true,
         builtin: true,
-    }]
+    }
+}
+
+/// 内置默认动态壁纸源（用户可自由开关，也可随时添加任意第三方公开 JSON 清单地址）。
+pub fn default_sources() -> Vec<WallpaperSourceConfig> {
+    vec![
+        builtin_bing_uhd_source(),
+        WallpaperSourceConfig {
+            id: "src-wallhaven".to_string(),
+            name: "Wallhaven 精选 16:9".to_string(),
+            kind: WallpaperSourceKind::Wallhaven,
+            url: "https://wallhaven.cc/api/v1/search?purity=100&sorting=toplist&ratios=16x9"
+                .to_string(),
+            enabled: true,
+            builtin: true,
+        },
+    ]
 }
 
 /// 返回当前系统下的 DozeWall 数据根目录。
@@ -266,6 +329,11 @@ pub fn thumbnail_cache_dir() -> PathBuf {
     app_data_dir().join("cache")
 }
 
+/// 远程更新安装包临时下载目录。
+pub fn updates_download_dir() -> PathBuf {
+    app_data_dir().join("updates")
+}
+
 impl AppConfig {
     /// 从指定路径读取配置文件；若文件不存在则返回默认配置。
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
@@ -278,7 +346,22 @@ impl AppConfig {
             .map_err(|e| format!("解析配置文件失败 ({}): {e}", path.display()))?;
         if cfg.schema_version < 2 {
             cfg.ui.show_tray_icon = true;
+        }
+        if cfg.schema_version < 3 {
+            if !cfg
+                .sources
+                .iter()
+                .any(|s| s.id == "src-bing-uhd" || s.kind == WallpaperSourceKind::BingUhd)
+            {
+                cfg.sources.insert(0, builtin_bing_uhd_source());
+            }
+            if !cfg.displays.is_empty() || !cfg.local_library.is_empty() {
+                cfg.onboarding_completed = true;
+            }
             cfg.schema_version = CONFIG_SCHEMA_VERSION;
+        }
+        if cfg.updates.manifest_url.trim().is_empty() {
+            cfg.updates.manifest_url = default_update_manifest_url();
         }
         Ok(cfg)
     }
@@ -397,12 +480,24 @@ mod tests {
         assert_eq!(migrated.schema_version, CONFIG_SCHEMA_VERSION);
         assert!(migrated.ui.show_tray_icon);
 
-        // v2 下用户主动关闭托盘图标应严格保留
-        let mut v2_cfg = migrated;
-        v2_cfg.ui.show_tray_icon = false;
-        v2_cfg.save_to_path(&path).expect("save v2");
-        let reloaded = AppConfig::load_from_path(&path).expect("reload v2");
+        // v3 下用户主动关闭托盘图标应严格保留，且自动补充必应每日 4K 源
+        assert!(migrated
+            .sources
+            .iter()
+            .any(|s| s.kind == WallpaperSourceKind::BingUhd));
+        let mut v3_cfg = migrated;
+        v3_cfg.ui.show_tray_icon = false;
+        v3_cfg.save_to_path(&path).expect("save v3");
+        let reloaded = AppConfig::load_from_path(&path).expect("reload v3");
         assert!(!reloaded.ui.show_tray_icon);
+        assert_eq!(
+            reloaded
+                .sources
+                .iter()
+                .filter(|s| s.kind == WallpaperSourceKind::BingUhd)
+                .count(),
+            1
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -58,6 +58,8 @@ pub struct UiPushEvent {
 pub enum UiHostEvent {
     RpcReply(UiRpcResponse),
     Push(UiPushEvent),
+    /// 远程更新安装程序已成功启动，优雅退出管理窗口释放文件占用。
+    ExitApp,
 }
 
 /// 构造安全转义的回调脚本（通过 `serde_json` 保证无注入风险）。

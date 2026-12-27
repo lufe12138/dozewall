@@ -9,6 +9,7 @@ rust-version.workspace = true
 dozewall-core = { path = "../../crates/dozewall-core" }
 dozewall-platform-win = { path = "../../crates/dozewall-platform-win" }
 dozewall-sources = { path = "../../crates/dozewall-sources" }
+dozewall-updater = { path = "../../crates/dozewall-updater" }
 png = "0.18"
 rfd = "0.18"
 serde = { version = "1.0", features = ["derive"] }

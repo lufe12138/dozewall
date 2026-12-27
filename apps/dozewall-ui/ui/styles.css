@@ -656,6 +656,221 @@ html[data-theme="dark"] .topo-stand-foot { background: #3E4351; }
 }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
+/* ==================== Update Banner & Progress ==================== */
+.nav-dot-badge {
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--accent);
+  color: #fff;
+  display: none;
+}
+.nav-dot-badge.visible { display: inline-flex; align-items: center; }
+
+.update-banner {
+  display: none;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  background: var(--accent-soft);
+  border-top: 1px solid var(--border-subtle);
+}
+.update-banner.visible { display: flex; }
+.update-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.update-ver-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.update-notes {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  white-space: pre-line;
+  max-height: 96px;
+  overflow-y: auto;
+}
+.update-progress-wrap {
+  display: none;
+  flex-direction: column;
+  gap: 5px;
+}
+.update-progress-wrap.visible { display: flex; }
+.update-progress-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+  overflow: hidden;
+}
+.update-progress-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 160ms ease;
+}
+.update-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+.update-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.manifest-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+.manifest-row .text-input { flex: 1; }
+
+/* ==================== First-Run 3-Step Onboarding Modal ==================== */
+.onboarding-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.42);
+  backdrop-filter: blur(8px);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 60;
+  padding: 20px;
+}
+.onboarding-backdrop.open { display: flex; }
+
+.onboarding-modal {
+  width: 100%;
+  max-width: 500px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-card);
+  border-radius: 16px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.24);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.onboarding-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 20px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.onboarding-steps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ob-step-dot {
+  width: 22px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-card);
+  transition: background 180ms ease, width 180ms ease;
+}
+.ob-step-dot.active {
+  width: 32px;
+  background: var(--accent);
+}
+.ob-step-dot.done {
+  background: var(--accent);
+  opacity: 0.45;
+}
+.onboarding-body {
+  padding: 22px 24px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ob-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+.ob-hero-logo {
+  width: 52px;
+  height: 52px;
+  border-radius: 13px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.ob-hero-logo img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ob-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.ob-desc {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.ob-screen-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ob-screen-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-plate);
+  border: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+}
+.ob-choice-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.ob-choice-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 16px 14px;
+  border-radius: 12px;
+  background: var(--bg-plate);
+  border: 1px solid var(--border-card);
+  cursor: pointer;
+  text-align: left;
+  color: var(--text-primary);
+  transition: border-color 150ms ease, background 150ms ease, transform 120ms ease;
+}
+.ob-choice-card:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  transform: translateY(-1px);
+}
+.ob-choice-title { font-size: 13.5px; font-weight: 600; }
+.ob-choice-sub { font-size: 12px; line-height: 1.45; color: var(--text-secondary); }
+.onboarding-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--border-subtle);
+}
+
 @media (max-width: 960px) {
   .gallery-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .health-plate { grid-template-columns: repeat(2, minmax(0, 1fr)); }

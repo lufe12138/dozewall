@@ -2,17 +2,23 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dozewall_core::config::{
-    AppConfig, ExtensionPreferences, LocalWallpaperItem, UiPreferences, WallpaperSourceConfig,
-    WallpaperSourceKind, thumbnail_cache_dir, wallpapers_download_dir,
+    AppConfig, DEFAULT_UPDATE_MANIFEST_URL, ExtensionPreferences, LocalWallpaperItem,
+    UiPreferences, UpdatePreferences, WallpaperSourceConfig, WallpaperSourceKind,
+    thumbnail_cache_dir, updates_download_dir, wallpapers_download_dir,
 };
 use dozewall_core::ipc::{DaemonDiagnostics, DaemonResponse, UiToDaemonCommand};
 use dozewall_core::model::{DisplayId, PowerPolicy, ScaleMode, WallpaperAsset, WallpaperKind};
 use dozewall_platform_win::autostart::{is_autostart_enabled, set_autostart_enabled};
 use dozewall_sources::downloader::download_remote_wallpaper;
 use dozewall_sources::{RemoteWallpaperItem, SourceRegistry, validate_public_http_url};
+use dozewall_updater::{
+    check_for_updates, detect_is_installed_mode, download_and_verify_installer,
+    launch_verified_installer, validate_https_update_url,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tao::event_loop::EventLoopProxy;
@@ -66,6 +72,8 @@ impl UiAppState {
 #[derive(Debug, Serialize)]
 struct BootstrapPayload {
     version: &'static str,
+    is_installed_mode: bool,
+    default_manifest_url: &'static str,
     config: AppConfig,
     cache_bytes: u64,
     cache_dir_display: String,
@@ -127,6 +135,8 @@ fn dispatch_action(
                 req.id,
                 BootstrapPayload {
                     version: env!("CARGO_PKG_VERSION"),
+                    is_installed_mode: detect_is_installed_mode(),
+                    default_manifest_url: DEFAULT_UPDATE_MANIFEST_URL,
                     config: cfg,
                     cache_bytes: compute_cache_size_bytes(),
                     cache_dir_display: thumbnail_cache_dir().display().to_string(),
@@ -180,6 +190,10 @@ fn dispatch_action(
         "remove_source" => handle_remove_source(state, req),
         "update_extensions" => handle_update_extensions(state, req),
         "update_ui_preferences" => handle_update_ui_preferences(state, req),
+        "complete_onboarding" => handle_complete_onboarding(state, req),
+        "update_update_preferences" => handle_update_update_preferences(state, req),
+        "check_updates" => handle_check_updates(state, req),
+        "download_and_install_update" => handle_download_and_install_update(req, proxy),
         "set_autostart" => handle_set_autostart(state, req),
         "clear_cache" => match clear_thumbnail_cache() {
             Ok(freed) => UiRpcResponse::ok(
@@ -678,4 +692,166 @@ fn handle_set_autostart(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResponse
         Err(err) => return UiRpcResponse::err(req.id, err),
     };
     UiRpcResponse::ok(req.id, json!({ "config": updated }))
+}
+
+fn handle_complete_onboarding(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResponse {
+    let updated = match state.update_config(|c| {
+        c.onboarding_completed = true;
+        Ok(())
+    }) {
+        Ok(c) => c,
+        Err(err) => return UiRpcResponse::err(req.id, err),
+    };
+    UiRpcResponse::ok(req.id, json!({ "config": updated }))
+}
+
+fn handle_update_update_preferences(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResponse {
+    let mut prefs: UpdatePreferences = match serde_json::from_value(req.payload.clone()) {
+        Ok(p) => p,
+        Err(e) => return UiRpcResponse::err(req.id, format!("更新偏好参数错误: {e}")),
+    };
+
+    if prefs.manifest_url.trim().is_empty() {
+        prefs.manifest_url = DEFAULT_UPDATE_MANIFEST_URL.to_string();
+    } else {
+        match validate_https_update_url(&prefs.manifest_url) {
+            Ok(valid) => prefs.manifest_url = valid,
+            Err(err) => return UiRpcResponse::err(req.id, err.to_string()),
+        }
+    }
+
+    let updated = match state.update_config(|c| {
+        c.updates = prefs;
+        Ok(())
+    }) {
+        Ok(c) => c,
+        Err(err) => return UiRpcResponse::err(req.id, err),
+    };
+    UiRpcResponse::ok(req.id, json!({ "config": updated }))
+}
+
+#[derive(Deserialize)]
+struct CheckUpdatesPayload {
+    #[serde(default)]
+    manifest_url: Option<String>,
+}
+
+fn handle_check_updates(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResponse {
+    let payload: CheckUpdatesPayload =
+        serde_json::from_value(req.payload.clone()).unwrap_or(CheckUpdatesPayload {
+            manifest_url: None,
+        });
+    let cfg = state.snapshot_config();
+    let url = payload
+        .manifest_url
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| cfg.updates.manifest_url.clone());
+
+    let result = match check_for_updates(&url, env!("CARGO_PKG_VERSION")) {
+        Ok(res) => res,
+        Err(err) => return UiRpcResponse::err(req.id, err.to_string()),
+    };
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let updated_cfg = state
+        .update_config(|c| {
+            c.updates.last_checked_unix_secs = now_secs;
+            Ok(())
+        })
+        .unwrap_or(cfg);
+
+    UiRpcResponse::ok(
+        req.id,
+        json!({
+            "result": result,
+            "config": updated_cfg,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct InstallUpdatePayload {
+    installer_url: String,
+    installer_sha256: String,
+    version: String,
+    #[serde(default)]
+    silent: bool,
+}
+
+fn handle_download_and_install_update(
+    req: &UiRpcRequest,
+    proxy: &EventLoopProxy<UiHostEvent>,
+) -> UiRpcResponse {
+    let payload: InstallUpdatePayload = match serde_json::from_value(req.payload.clone()) {
+        Ok(p) => p,
+        Err(e) => return UiRpcResponse::err(req.id, format!("安装更新参数错误: {e}")),
+    };
+
+    let mut last_pct: u8 = 0;
+    let _ = proxy.send_event(UiHostEvent::Push(UiPushEvent {
+        event: "update_progress".to_string(),
+        payload: json!({ "stage": "downloading", "percent": 2 }),
+    }));
+
+    let verified_path = match download_and_verify_installer(
+        &payload.installer_url,
+        &payload.installer_sha256,
+        &payload.version,
+        &updates_download_dir(),
+        |done, total| {
+            let pct = total
+                .filter(|&t| t > 0)
+                .map(|t| ((done.saturating_mul(95)) / t).min(95) as u8)
+                .unwrap_or(50);
+            if pct >= last_pct.saturating_add(4) || last_pct == 0 {
+                last_pct = pct;
+                let _ = proxy.send_event(UiHostEvent::Push(UiPushEvent {
+                    event: "update_progress".to_string(),
+                    payload: json!({ "stage": "downloading", "percent": pct }),
+                }));
+            }
+        },
+    ) {
+        Ok(path) => path,
+        Err(err) => return UiRpcResponse::err(req.id, err.to_string()),
+    };
+
+    let _ = proxy.send_event(UiHostEvent::Push(UiPushEvent {
+        event: "update_progress".to_string(),
+        payload: json!({ "stage": "verifying_done", "percent": 98 }),
+    }));
+
+    // 启动安装程序前优雅停止后台守护，彻底解除 dozewalld.exe 的文件占用
+    if query_live_diagnostics().is_some() {
+        let _ = send_command(&UiToDaemonCommand::ShutdownDaemon);
+        for _ in 0..15 {
+            thread::sleep(Duration::from_millis(100));
+            if query_live_diagnostics().is_none() {
+                break;
+            }
+        }
+    }
+
+    if let Err(err) = launch_verified_installer(&verified_path, payload.silent) {
+        return UiRpcResponse::err(req.id, err.to_string());
+    }
+
+    let _ = proxy.send_event(UiHostEvent::Push(UiPushEvent {
+        event: "update_progress".to_string(),
+        payload: json!({ "stage": "launching", "percent": 100 }),
+    }));
+
+    // 延迟 350ms 退出管理中心，确保前端收到回复后释放 dozewall-ui.exe 文件句柄供安装器覆盖
+    let exit_proxy = proxy.clone();
+    let _ = thread::Builder::new()
+        .name("dozewall-update-exit".to_string())
+        .spawn(move || {
+            thread::sleep(Duration::from_millis(350));
+            let _ = exit_proxy.send_event(UiHostEvent::ExitApp);
+        });
+
+    UiRpcResponse::ok(req.id, json!({ "launched": true }))
 }

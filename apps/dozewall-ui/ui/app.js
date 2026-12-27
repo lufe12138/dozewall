@@ -21,6 +21,13 @@
       const { remote_id, percent } = ev.payload;
       state.downloadProgress.set(remote_id, percent);
       if (state.activeView === "discover") renderDiscoverView();
+    } else if (ev.event === "update_progress" && ev.payload) {
+      state.updateInstalling = true;
+      state.updateProgress = {
+        stage: ev.payload.stage || "downloading",
+        percent: Number(ev.payload.percent || 0),
+      };
+      renderUpdateSection();
     }
   };
 
@@ -39,7 +46,9 @@
   // ==================== Live Application State ====================
   const state = {
     activeView: "library",
-    version: "0.4.0",
+    version: "0.5.0",
+    isInstalledMode: false,
+    defaultManifestUrl: "",
     daemonOnline: false,
     diagnostics: null,
     config: null,
@@ -59,6 +68,12 @@
     inspectorWpId: null,
     draftScale: "Fill",
     draftVolume: 0,
+    onboardingStep: 1,
+    updateChecking: false,
+    updateInstalling: false,
+    updateProgress: null,
+    updateResult: null,
+    updateError: null,
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -776,7 +791,12 @@
       const isBad = summary?.health?.status === "unreachable";
       const itemCount =
         summary?.health?.status === "healthy" ? summary.health.item_count : null;
-      const kindLabel = src.kind === "wallhaven" ? "公开适配器" : "JSON 清单";
+      const kindLabel =
+        src.kind === "bing_uhd"
+          ? "必应官方 4K"
+          : src.kind === "wallhaven"
+          ? "公开适配器"
+          : "JSON 清单";
 
       const row = document.createElement("div");
       row.className = "plate-row";
@@ -933,6 +953,239 @@
     }
     $("#cache-desc").textContent = `${state.cacheDirDisplay} · 已用 ${formatMb(state.cacheBytes)}`;
     applyThemeVisual(state.config.ui?.theme, state.config.ui?.accent);
+    renderUpdateSection();
+  }
+
+  // ==================== Remote Update Section ====================
+  function renderUpdateSection() {
+    if (!state.config) return;
+    const upd = state.config.updates || {};
+    $("#install-mode-pill").textContent = state.isInstalledMode
+      ? "安装版 · 支持静默升级"
+      : "绿色版 · 支持向导升级";
+    $("#auto-update-toggle").checked = upd.auto_check_on_open !== false;
+    const manifestInput = $("#update-manifest-input");
+    if (document.activeElement !== manifestInput) {
+      manifestInput.value = upd.manifest_url || state.defaultManifestUrl || "";
+    }
+
+    const checkBtn = $("#check-update-btn");
+    checkBtn.disabled = state.updateChecking || state.updateInstalling;
+    checkBtn.textContent = state.updateChecking ? "正在检查..." : "检查更新";
+
+    const res = state.updateResult;
+    const skipped = upd.skipped_version && res && upd.skipped_version === res.latest_version;
+    const hasUpdate = Boolean(res && res.update_available && !skipped);
+    $("#nav-update-badge").classList.toggle("visible", hasUpdate);
+
+    const statusDesc = $("#update-status-desc");
+    if (state.updateError) {
+      statusDesc.textContent = `上次检查失败：${state.updateError}`;
+    } else if (res && !res.update_available) {
+      statusDesc.textContent = `当前已是最新版本 v${state.version}（支持自定义国内镜像清单地址）`;
+    } else if (hasUpdate) {
+      statusDesc.textContent = `检测到新版本 v${res.latest_version}，下载前强制验证 SHA-256 安全指纹`;
+    } else {
+      statusDesc.textContent =
+        "仅在打开管理中心时按需检查，安装包下载前强制核验 SHA-256 指纹";
+    }
+
+    const banner = $("#update-available-banner");
+    banner.classList.toggle("visible", hasUpdate);
+    if (hasUpdate && res) {
+      $("#update-ver-heading").textContent = `v${state.version} → v${res.latest_version}`;
+      $("#update-size-label").textContent =
+        res.installer_size_bytes > 0 ? formatMb(res.installer_size_bytes) : "";
+      $("#update-notes-text").textContent =
+        (res.notes || "").trim() || "包含性能优化与体验改进，推荐升级。";
+
+      const installBtn = $("#install-update-btn");
+      installBtn.disabled = state.updateInstalling;
+      installBtn.textContent = state.updateInstalling
+        ? "正在下载并校验..."
+        : state.isInstalledMode
+        ? "下载并静默更新"
+        : "下载并启动安装向导";
+      $("#skip-update-btn").disabled = state.updateInstalling;
+
+      const progWrap = $("#update-progress-wrap");
+      progWrap.classList.toggle("visible", Boolean(state.updateProgress));
+      if (state.updateProgress) {
+        const pct = Math.min(100, Math.max(0, state.updateProgress.percent));
+        $("#update-progress-fill").style.width = `${pct}%`;
+        $("#update-progress-pct").textContent = `${pct}%`;
+        const stageMap = {
+          downloading: "正在流式下载安装包...",
+          verifying_done: "SHA-256 指纹核验通过，正在安全停止旧后台...",
+          launching: "正在拉起新版安装程序，管理窗口将自动关闭...",
+        };
+        $("#update-progress-stage").textContent =
+          stageMap[state.updateProgress.stage] || "正在处理更新...";
+      }
+    }
+  }
+
+  async function runUpdateCheck(manual = true) {
+    if (state.updateChecking || state.updateInstalling) return;
+    state.updateChecking = true;
+    state.updateError = null;
+    renderUpdateSection();
+    try {
+      const customUrl = $("#update-manifest-input")?.value?.trim() || "";
+      const res = await invoke("check_updates", {
+        manifest_url: customUrl || null,
+      });
+      if (res?.config) state.config = res.config;
+      state.updateResult = res?.result || null;
+      if (manual) {
+        if (state.updateResult?.update_available) {
+          showToast(`发现新版本 v${state.updateResult.latest_version}`);
+        } else {
+          showToast(`当前已是最新版本 v${state.version}`);
+        }
+      }
+    } catch (err) {
+      state.updateError = err.message;
+      if (manual) {
+        showToast(`检查更新失败：${err.message}`);
+      }
+    } finally {
+      state.updateChecking = false;
+      renderUpdateSection();
+    }
+  }
+
+  // ==================== First-Run 3-Step Onboarding ====================
+  function openOnboarding(step = 1) {
+    state.onboardingStep = step;
+    renderOnboarding();
+    $("#onboarding-backdrop").classList.add("open");
+  }
+
+  async function finishOnboarding(navigateToView = null, triggerImport = false) {
+    $("#onboarding-backdrop").classList.remove("open");
+    if (state.config && !state.config.onboarding_completed) {
+      state.config.onboarding_completed = true;
+      try {
+        const res = await invoke("complete_onboarding");
+        if (res?.config) state.config = res.config;
+      } catch {
+        // 忽略首次引导标记落盘异常，避免阻断用户使用
+      }
+    }
+    if (navigateToView) switchView(navigateToView);
+    if (triggerImport) importFiles();
+  }
+
+  function renderOnboarding() {
+    const step = state.onboardingStep;
+    $$("#ob-step-dots .ob-step-dot").forEach((el) => {
+      const idx = Number(el.dataset.obDot);
+      el.classList.toggle("active", idx === step);
+      el.classList.toggle("done", idx < step);
+    });
+
+    $("#ob-prev-btn").style.visibility = step > 1 ? "visible" : "hidden";
+    const nextBtn = $("#ob-next-btn");
+    nextBtn.style.display = step < 3 ? "inline-flex" : "none";
+
+    const body = $("#ob-body");
+    if (step === 1) {
+      const displays = getDisplays();
+      const dispHtml =
+        displays.length > 0
+          ? displays
+              .map(
+                (s) => `
+              <div class="ob-screen-item">
+                <span><strong>屏幕 #${s.display.display_index}</strong> · ${escapeHtml(s.display.name)}</span>
+                <span class="tabular" style="color:var(--text-secondary);">${s.display.bounds.width}×${s.display.bounds.height}${s.display.is_primary ? " · 主屏" : ""}</span>
+              </div>`
+              )
+              .join("")
+          : `<div class="ob-screen-item"><span>后台守护连接就绪后将自动识别你的物理显示器</span><span class="inline-pill">待命</span></div>`;
+
+      body.innerHTML = `
+        <div class="ob-hero">
+          <div class="ob-hero-logo"><img src="logo_1a.png" alt="DozeWall" /></div>
+          <div>
+            <h3 class="ob-title">欢迎使用 DozeWall v${escapeHtml(state.version)}</h3>
+            <p class="ob-desc">管理界面关闭即彻底退出（0 MB），纯原生后台常驻仅约 1.7 MB，4K 动态壁纸全屏游戏时自动归还 100% 显存。</p>
+          </div>
+        </div>
+        <div class="ob-screen-list">${dispHtml}</div>
+      `;
+    } else if (step === 2) {
+      const autostart = Boolean(state.config?.autostart_enabled);
+      const gameRelease = state.config?.power_policy?.release_vram_on_fullscreen_game !== false;
+      body.innerHTML = `
+        <div>
+          <h3 class="ob-title">推荐节能与启动偏好</h3>
+          <p class="ob-desc">随时可在「智能休眠」或「通用与外观」中修改。</p>
+        </div>
+        <div class="plate">
+          <div class="plate-row">
+            <div class="row-text">
+              <div class="row-title">登录系统时静默自启后台</div>
+              <div class="row-desc">开机直接恢复桌面壁纸，不弹出任何窗口</div>
+            </div>
+            <label class="switch"><input type="checkbox" ${autostart ? "checked" : ""} id="ob-autostart" /><span class="slider"></span></label>
+          </div>
+          <div class="plate-row">
+            <div class="row-text">
+              <div class="row-title">全屏游戏与锁屏时释放显存</div>
+              <div class="row-desc">仅退出被游戏覆盖屏幕的解码进程，零抢占显卡</div>
+            </div>
+            <label class="switch"><input type="checkbox" ${gameRelease ? "checked" : ""} id="ob-game" /><span class="slider"></span></label>
+          </div>
+        </div>
+      `;
+      $("#ob-autostart").addEventListener("change", async (e) => {
+        try {
+          const res = await invoke("set_autostart", { enabled: e.target.checked });
+          if (res?.config) state.config = res.config;
+          renderGeneralView();
+        } catch (err) {
+          e.target.checked = !e.target.checked;
+          showToast(`设置开机自启失败：${err.message}`);
+        }
+      });
+      $("#ob-game").addEventListener("change", async (e) => {
+        const nextPolicy = {
+          ...(state.config?.power_policy || {
+            pause_when_occluded: true,
+            pause_on_battery_saver: true,
+          }),
+          release_vram_on_fullscreen_game: e.target.checked,
+        };
+        try {
+          const res = await invoke("update_power_policy", nextPolicy);
+          if (res?.config) state.config = res.config;
+          renderPowerView();
+        } catch (err) {
+          showToast(`更新策略失败：${err.message}`);
+        }
+      });
+    } else {
+      body.innerHTML = `
+        <div>
+          <h3 class="ob-title">挑选你的第一张壁纸</h3>
+          <p class="ob-desc">支持本地 4K MP4 视频与高清图片，也可直接浏览内置的必应每日 4K 与 Wallhaven 动态源。</p>
+        </div>
+        <div class="ob-choice-grid">
+          <button class="ob-choice-card" id="ob-pick-local">
+            <span class="ob-choice-title">导入本地壁纸 / 视频</span>
+            <span class="ob-choice-sub">选择电脑里的 MP4、PNG 或 JPG，静音播放自动走零拷贝硬解</span>
+          </button>
+          <button class="ob-choice-card" id="ob-go-discover">
+            <span class="ob-choice-title">浏览发现壁纸</span>
+            <span class="ob-choice-sub">国内直连必应每日 4K 精选与 Wallhaven 16:9 高清图库</span>
+          </button>
+        </div>
+      `;
+      $("#ob-pick-local").addEventListener("click", () => finishOnboarding("library", true));
+      $("#ob-go-discover").addEventListener("click", () => finishOnboarding("discover", false));
+    }
   }
 
   function renderAll() {
@@ -1305,6 +1558,96 @@
     }
   });
 
+  // Remote Update event bindings
+  $("#check-update-btn").addEventListener("click", () => runUpdateCheck(true));
+  $("#auto-update-toggle").addEventListener("change", async (e) => {
+    if (!state.config) return;
+    const nextUpd = { ...state.config.updates, auto_check_on_open: e.target.checked };
+    try {
+      const res = await invoke("update_update_preferences", nextUpd);
+      if (res?.config) state.config = res.config;
+      showToast(e.target.checked ? "已开启打开界面时按需检查更新" : "已切换为仅手动检查更新");
+    } catch (err) {
+      e.target.checked = !e.target.checked;
+      showToast(`保存更新设置失败：${err.message}`);
+    }
+  });
+  $("#save-manifest-btn").addEventListener("click", async () => {
+    if (!state.config) return;
+    const url = $("#update-manifest-input").value.trim();
+    const nextUpd = { ...state.config.updates, manifest_url: url };
+    try {
+      const res = await invoke("update_update_preferences", nextUpd);
+      if (res?.config) state.config = res.config;
+      renderUpdateSection();
+      showToast("已保存远程更新清单地址");
+    } catch (err) {
+      showToast(`更新源地址无效：${err.message}`);
+    }
+  });
+  $("#reset-manifest-btn").addEventListener("click", async () => {
+    if (!state.config) return;
+    const nextUpd = { ...state.config.updates, manifest_url: state.defaultManifestUrl || "" };
+    try {
+      const res = await invoke("update_update_preferences", nextUpd);
+      if (res?.config) state.config = res.config;
+      renderUpdateSection();
+      showToast("已恢复默认 GitHub Releases 更新源");
+    } catch (err) {
+      showToast(`恢复默认失败：${err.message}`);
+    }
+  });
+  $("#skip-update-btn").addEventListener("click", async () => {
+    if (!state.config || !state.updateResult) return;
+    const ver = state.updateResult.latest_version;
+    const nextUpd = { ...state.config.updates, skipped_version: ver };
+    try {
+      const res = await invoke("update_update_preferences", nextUpd);
+      if (res?.config) state.config = res.config;
+      renderUpdateSection();
+      showToast(`已忽略版本 v${ver}`);
+    } catch (err) {
+      showToast(`保存失败：${err.message}`);
+    }
+  });
+  $("#install-update-btn").addEventListener("click", async () => {
+    const res = state.updateResult;
+    if (!res || state.updateInstalling) return;
+    state.updateInstalling = true;
+    state.updateProgress = { stage: "downloading", percent: 2 };
+    renderUpdateSection();
+    try {
+      await invoke("download_and_install_update", {
+        installer_url: res.installer_url,
+        installer_sha256: res.installer_sha256,
+        version: res.latest_version,
+        silent: state.isInstalledMode,
+      });
+      showToast("安装程序已启动，即将自动完成升级...");
+    } catch (err) {
+      state.updateInstalling = false;
+      state.updateProgress = null;
+      renderUpdateSection();
+      showToast(`更新失败：${err.message}`);
+    }
+  });
+
+  // Onboarding controls
+  $("#ob-skip-btn").addEventListener("click", () => finishOnboarding());
+  $("#ob-prev-btn").addEventListener("click", () => {
+    if (state.onboardingStep > 1) {
+      state.onboardingStep -= 1;
+      renderOnboarding();
+    }
+  });
+  $("#ob-next-btn").addEventListener("click", () => {
+    if (state.onboardingStep < 3) {
+      state.onboardingStep += 1;
+      renderOnboarding();
+    }
+  });
+  $("#reopen-onboarding-btn").addEventListener("click", () => openOnboarding(1));
+
   // Periodic live health refresh while viewing Power tab
   setInterval(() => {
     if (state.activeView === "power" && state.daemonOnline) {
@@ -1316,7 +1659,9 @@
   async function bootstrap() {
     try {
       const data = await invoke("bootstrap");
-      state.version = data.version || "0.4.0";
+      state.version = data.version || "0.5.0";
+      state.isInstalledMode = Boolean(data.is_installed_mode);
+      state.defaultManifestUrl = data.default_manifest_url || "";
       state.config = data.config;
       state.cacheBytes = data.cache_bytes || 0;
       state.cacheDirDisplay = data.cache_dir_display || "";
@@ -1324,6 +1669,17 @@
       state.diagnostics = data.diagnostics || null;
       syncDraftFromSelectedDisplay();
       renderAll();
+
+      if (state.config && !state.config.onboarding_completed) {
+        openOnboarding(1);
+      }
+
+      // 每 24 小时最多自动按需检查一次远程更新（关闭窗口后零后台联网）
+      const upd = state.config?.updates;
+      const nowSecs = Math.floor(Date.now() / 1000);
+      if (upd?.auto_check_on_open !== false && nowSecs - (upd?.last_checked_unix_secs || 0) >= 86400) {
+        setTimeout(() => runUpdateCheck(false), 1200);
+      }
     } catch (err) {
       showToast(`初始化管理界面失败：${err.message}`);
     }

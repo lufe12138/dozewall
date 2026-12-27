@@ -77,6 +77,7 @@
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z"/></svg>
           </span>
           <span>通用与外观</span>
+          <span class="nav-dot-badge" id="nav-update-badge">新版</span>
         </button>
       </div>
 
@@ -427,6 +428,53 @@
               </div>
             </div>
 
+            <div class="group-heading"><span>软件更新（关窗零后台联网）</span></div>
+            <div class="plate">
+              <div class="plate-row">
+                <div class="row-text">
+                  <div class="row-title">
+                    <span>版本检查与一键更新</span>
+                    <span class="inline-pill" id="install-mode-pill">检测中</span>
+                  </div>
+                  <div class="row-desc" id="update-status-desc">仅在打开管理中心时按需检查，安装包下载前强制核验 SHA-256 指纹</div>
+                </div>
+                <button class="btn btn-primary" id="check-update-btn">检查更新</button>
+              </div>
+              <div class="update-banner" id="update-available-banner">
+                <div class="update-banner-head">
+                  <div class="update-ver-line">
+                    <span id="update-ver-heading">发现新版本</span>
+                    <span class="inline-pill ok">SHA-256 安全校验</span>
+                  </div>
+                  <span class="tabular" id="update-size-label" style="font-size:12px;color:var(--text-secondary);"></span>
+                </div>
+                <div class="update-notes" id="update-notes-text"></div>
+                <div class="update-progress-wrap" id="update-progress-wrap">
+                  <div class="update-progress-track"><div class="update-progress-fill" id="update-progress-fill"></div></div>
+                  <div class="update-progress-meta">
+                    <span id="update-progress-stage">正在下载安装包...</span>
+                    <span class="tabular" id="update-progress-pct">0%</span>
+                  </div>
+                </div>
+                <div class="update-actions">
+                  <button class="btn btn-primary" id="install-update-btn">下载并一键更新</button>
+                  <button class="btn btn-soft" id="skip-update-btn">忽略此版本</button>
+                </div>
+              </div>
+              <div class="plate-row">
+                <div class="row-text">
+                  <div class="row-title">打开管理中心时自动检查更新</div>
+                  <div class="row-desc">每 24 小时最多检查一次，关闭窗口后不留任何后台联网任务</div>
+                </div>
+                <label class="switch"><input type="checkbox" checked id="auto-update-toggle" /><span class="slider"></span></label>
+              </div>
+              <div class="manifest-row">
+                <input class="text-input" id="update-manifest-input" type="url" placeholder="https://.../latest.json（可替换为国内镜像清单）" aria-label="远程更新清单地址" />
+                <button class="btn btn-soft" id="save-manifest-btn">保存源</button>
+                <button class="btn btn-ghost" id="reset-manifest-btn">默认</button>
+              </div>
+            </div>
+
             <div class="group-heading"><span>关于</span></div>
             <div class="plate">
               <div class="plate-row">
@@ -439,7 +487,10 @@
                     <div class="row-desc">关窗即彻底释放界面进程（0 MB），后台纯原生守护常驻低占用</div>
                   </div>
                 </div>
-                <span class="tabular" id="app-version" style="font-size:12.5px;color:var(--text-tertiary);">v0.4.0</span>
+                <div style="display:flex;align-items:center;gap:10px;">
+                  <button class="btn btn-soft" id="reopen-onboarding-btn" style="height:28px;padding:0 10px;font-size:12px;">新手引导</button>
+                  <span class="tabular" id="app-version" style="font-size:12.5px;color:var(--text-tertiary);">v0.5.0</span>
+                </div>
               </div>
             </div>
           </section>
@@ -494,6 +545,25 @@
           <button class="btn btn-danger" id="drawer-remove-btn">移除壁纸</button>
         </div>
       </aside>
+    </div>
+  </div>
+
+  <!-- First-Run 3-Step Lightweight Onboarding Modal -->
+  <div class="onboarding-backdrop" id="onboarding-backdrop" role="dialog" aria-modal="true" aria-label="欢迎使用 DozeWall">
+    <div class="onboarding-modal">
+      <div class="onboarding-head">
+        <div class="onboarding-steps" id="ob-step-dots">
+          <span class="ob-step-dot active" data-ob-dot="1"></span>
+          <span class="ob-step-dot" data-ob-dot="2"></span>
+          <span class="ob-step-dot" data-ob-dot="3"></span>
+        </div>
+        <button class="btn btn-ghost" id="ob-skip-btn" style="height:28px;padding:0 8px;font-size:12px;">跳过引导</button>
+      </div>
+      <div class="onboarding-body" id="ob-body"></div>
+      <div class="onboarding-foot">
+        <button class="btn btn-soft" id="ob-prev-btn" style="visibility:hidden;">上一步</button>
+        <button class="btn btn-primary" id="ob-next-btn">下一步</button>
+      </div>
     </div>
   </div>
 

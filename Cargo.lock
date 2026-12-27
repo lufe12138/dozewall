@@ -493,7 +493,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "dozewall-core"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -501,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "dozewall-platform-win"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "dozewall-core",
  "windows 0.101.0",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "dozewall-sources"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "dozewall-core",
  "serde",
@@ -520,11 +520,12 @@ dependencies = [
 
 [[package]]
 name = "dozewall-ui"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "dozewall-core",
  "dozewall-platform-win",
  "dozewall-sources",
+ "dozewall-updater",
  "png",
  "rfd",
  "serde",
@@ -535,8 +536,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dozewall-updater"
+version = "0.5.0"
+dependencies = [
+ "dozewall-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ureq",
+]
+
+[[package]]
 name = "dozewalld"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "dozewall-core",
  "dozewall-platform-win",
