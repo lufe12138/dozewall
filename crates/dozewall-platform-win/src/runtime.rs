@@ -249,8 +249,20 @@ pub struct WinProcessGuard {
 }
 
 impl WinProcessGuard {
-    /// 初始化 Per-Monitor V2 高分屏物理像素感知、COM、Media Foundation，并预先创建主线程隐藏监听窗口。
+    /// 初始化常驻后台主守护进程运行环境（高分屏物理像素感知、COM、隐藏监听窗口与锁屏会话通知）。
+    ///
+    /// 注意：主守护进程刻意**不调用** `MFStartup` 与 `D3D11CreateDevice`，彻底避免把 Media Foundation
+    /// 和 NVIDIA/AMD/Intel 64 位显卡驱动常驻拉进主进程，确保深度休眠及静态壁纸下主进程长期保持 ~12~15 MiB。
     pub fn init() -> Result<Self, PlatformError> {
+        Self::init_internal(false, true)
+    }
+
+    /// 初始化独立视频解码工作子进程运行环境（高分屏物理像素感知、COM、`MFStartup` 与隐藏监听窗口）。
+    pub fn init_video_worker() -> Result<Self, PlatformError> {
+        Self::init_internal(true, false)
+    }
+
+    fn init_internal(enable_mf: bool, enable_wts: bool) -> Result<Self, PlatformError> {
         #[cfg(target_os = "windows")]
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -262,7 +274,7 @@ impl WinProcessGuard {
                 )));
             }
 
-            if let Err(err) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+            if enable_mf && let Err(err) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
                 CoUninitialize();
                 return Err(PlatformError::new(format!(
                     "初始化 Windows Media Foundation 硬件媒体子系统失败: {err}"
@@ -275,7 +287,9 @@ impl WinProcessGuard {
             let watcher_hwnd = match create_shell_watcher_window() {
                 Ok(hwnd) => hwnd,
                 Err(err) => {
-                    let _ = MFShutdown();
+                    if enable_mf {
+                        let _ = MFShutdown();
+                    }
                     CoUninitialize();
                     return Err(err);
                 }
@@ -283,19 +297,23 @@ impl WinProcessGuard {
             let raw = watcher_hwnd.0 as isize;
             WATCHER_HWND_RAW.store(raw, Ordering::SeqCst);
             SESSION_LOCKED.store(false, Ordering::SeqCst);
-            let wts_registered =
-                WTSRegisterSessionNotification(watcher_hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
+            let wts_registered = if enable_wts {
+                WTSRegisterSessionNotification(watcher_hwnd, NOTIFY_FOR_THIS_SESSION).is_ok()
+            } else {
+                false
+            };
 
             Ok(Self {
                 watcher_hwnd_raw: raw,
                 wts_registered,
-                mf_started: true,
+                mf_started: enable_mf,
                 com_uninit_needed: true,
             })
         }
 
         #[cfg(not(target_os = "windows"))]
         {
+            let _ = (enable_mf, enable_wts);
             Ok(Self {})
         }
     }

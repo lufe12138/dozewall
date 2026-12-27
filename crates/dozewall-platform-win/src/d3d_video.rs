@@ -203,7 +203,7 @@ impl D3dZeroCopyVideoSession {
             }),
             wake: Condvar::new(),
             diagnostics: Mutex::new(VideoDiagnostics {
-                engine_label: ENGINE_LABEL,
+                engine_label: ENGINE_LABEL.to_string(),
                 target_size: (placement.width, placement.height),
                 ..Default::default()
             }),
@@ -252,7 +252,7 @@ impl D3dZeroCopyVideoSession {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| VideoDiagnostics {
-                engine_label: ENGINE_LABEL,
+                engine_label: ENGINE_LABEL.to_string(),
                 ..Default::default()
             })
     }
@@ -355,22 +355,42 @@ impl VideoStreamFormat {
     }
 }
 
+/// 按严格逆序排列的 D3D11 渲染对象组（先销毁解码器、处理器与交换链，再清空冲刷命令队列，最后释放设备）。
+#[cfg(target_os = "windows")]
+struct D3dRenderObjects {
+    reader: IMFSourceReader,
+    vp: ID3D11VideoProcessor,
+    vp_enum: ID3D11VideoProcessorEnumerator,
+    swap_chain: IDXGISwapChain1,
+    video_context: ID3D11VideoContext,
+    video_device: ID3D11VideoDevice,
+}
+
 #[cfg(target_os = "windows")]
 struct D3dPipeline {
-    d3d_device: ID3D11Device,
-    _d3d_context: ID3D11DeviceContext,
+    /// 放在最顶部并在 `Drop` 中先于 `ClearState + Flush` 释放，杜绝 NVIDIA 驱动残留共享显存。
+    objects: Option<D3dRenderObjects>,
     _dxgi_manager: IMFDXGIDeviceManager,
-    video_device: ID3D11VideoDevice,
-    video_context: ID3D11VideoContext,
-    swap_chain: IDXGISwapChain1,
-    vp_enum: ID3D11VideoProcessorEnumerator,
-    vp: ID3D11VideoProcessor,
-    reader: IMFSourceReader,
+    d3d_context: ID3D11DeviceContext,
+    d3d_device: ID3D11Device,
     format: VideoStreamFormat,
     output_width: u32,
     output_height: u32,
     scale_mode: ScaleMode,
     frame_counter: u32,
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for D3dPipeline {
+    fn drop(&mut self) {
+        // 1. 先按严格逆序销毁 SourceReader、VideoProcessor 与 SwapChain，释放全部纹理引用
+        drop(self.objects.take());
+        // 2. 清空并冲刷显卡即时命令队列，督促驱动立即回收所有显存与共享内存页表
+        unsafe {
+            self.d3d_context.ClearState();
+            self.d3d_context.Flush();
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -482,7 +502,7 @@ fn run_video_worker(
         }
 
         // 2. 向硬件解码器拉取下一帧（每次仅持有一份样本，画完立即释放回解码池）
-        match read_next_video_sample(&pipeline.reader) {
+        match read_next_video_sample(&pipeline.objs().reader) {
             Ok(ReadFrameResult::EndOfStream) => {
                 if frames_in_current_loop == 0 {
                     push_signal(
@@ -495,7 +515,7 @@ fn run_video_worker(
                     );
                     break;
                 }
-                if let Err(reason) = seek_to_start(&pipeline.reader) {
+                if let Err(reason) = seek_to_start(&pipeline.objs().reader) {
                     push_signal(
                         &queue,
                         &display_id,
@@ -873,15 +893,17 @@ fn init_d3d_pipeline(
             create_video_processor(&video_device, &video_context, &format, output_width, output_height)?;
 
         let mut pipeline = D3dPipeline {
-            d3d_device,
-            _d3d_context: d3d_context,
+            objects: Some(D3dRenderObjects {
+                reader,
+                vp,
+                vp_enum,
+                swap_chain,
+                video_context,
+                video_device,
+            }),
             _dxgi_manager: dxgi_manager,
-            video_device,
-            video_context,
-            swap_chain,
-            vp_enum,
-            vp,
-            reader,
+            d3d_context,
+            d3d_device,
             format,
             output_width,
             output_height,
@@ -1063,25 +1085,41 @@ fn create_video_processor(
 
 #[cfg(target_os = "windows")]
 impl D3dPipeline {
+    fn objs(&self) -> &D3dRenderObjects {
+        self.objects
+            .as_ref()
+            .expect("D3dRenderObjects alive until Drop")
+    }
+
+    fn objs_mut(&mut self) -> &mut D3dRenderObjects {
+        self.objects
+            .as_mut()
+            .expect("D3dRenderObjects alive until Drop")
+    }
+
     fn refresh_input_format(&mut self) -> Result<(), String> {
-        let new_format = read_stream_format(&self.reader)?;
+        let new_format = read_stream_format(&self.objs().reader)?;
         let size_changed = new_format.coded_width != self.format.coded_width
             || new_format.coded_height != self.format.coded_height;
         self.format = new_format;
 
+        let out_w = self.output_width;
+        let out_h = self.output_height;
+        let fmt = self.format;
         if size_changed {
-            let (vp_enum, vp) = create_video_processor(
-                &self.video_device,
-                &self.video_context,
-                &self.format,
-                self.output_width,
-                self.output_height,
-            )?;
-            self.vp_enum = vp_enum;
-            self.vp = vp;
-        } else if let Ok(vc1) = self.video_context.cast::<ID3D11VideoContext1>() {
-            unsafe {
-                vc1.VideoProcessorSetStreamColorSpace1(&self.vp, 0, self.format.input_color_space);
+            let (vp_enum, vp) = {
+                let o = self.objs();
+                create_video_processor(&o.video_device, &o.video_context, &fmt, out_w, out_h)?
+            };
+            let o = self.objs_mut();
+            o.vp_enum = vp_enum;
+            o.vp = vp;
+        } else {
+            let o = self.objs();
+            if let Ok(vc1) = o.video_context.cast::<ID3D11VideoContext1>() {
+                unsafe {
+                    vc1.VideoProcessorSetStreamColorSpace1(&o.vp, 0, fmt.input_color_space);
+                }
             }
         }
         self.apply_viewport_rects();
@@ -1100,7 +1138,8 @@ impl D3dPipeline {
         self.scale_mode = new_scale;
         if new_width != self.output_width || new_height != self.output_height {
             unsafe {
-                self.swap_chain
+                self.objs()
+                    .swap_chain
                     .ResizeBuffers(
                         2,
                         new_width,
@@ -1113,15 +1152,20 @@ impl D3dPipeline {
             self.output_width = new_width;
             self.output_height = new_height;
 
-            let (vp_enum, vp) = create_video_processor(
-                &self.video_device,
-                &self.video_context,
-                &self.format,
-                self.output_width,
-                self.output_height,
-            )?;
-            self.vp_enum = vp_enum;
-            self.vp = vp;
+            let fmt = self.format;
+            let (vp_enum, vp) = {
+                let o = self.objs();
+                create_video_processor(
+                    &o.video_device,
+                    &o.video_context,
+                    &fmt,
+                    new_width,
+                    new_height,
+                )?
+            };
+            let o = self.objs_mut();
+            o.vp_enum = vp_enum;
+            o.vp = vp;
         }
         self.apply_viewport_rects();
         Ok(())
@@ -1186,21 +1230,22 @@ impl D3dPipeline {
             ScaleMode::Stretch => (ap, full_target),
         };
 
+        let o = self.objs();
         unsafe {
-            self.video_context.VideoProcessorSetStreamSourceRect(
-                &self.vp,
+            o.video_context.VideoProcessorSetStreamSourceRect(
+                &o.vp,
                 0,
                 true,
                 Some(&raw const src_rect),
             );
-            self.video_context.VideoProcessorSetStreamDestRect(
-                &self.vp,
+            o.video_context.VideoProcessorSetStreamDestRect(
+                &o.vp,
                 0,
                 true,
                 Some(&raw const dst_rect),
             );
-            self.video_context.VideoProcessorSetOutputTargetRect(
-                &self.vp,
+            o.video_context.VideoProcessorSetOutputTargetRect(
+                &o.vp,
                 true,
                 Some(&raw const full_target),
             );
@@ -1208,6 +1253,8 @@ impl D3dPipeline {
     }
 
     fn render_and_present(&mut self, sample: &IMFSample) -> Result<(), String> {
+        let frame_counter = self.frame_counter;
+        let o = self.objs();
         unsafe {
             let buffer = sample
                 .GetBufferByIndex(0)
@@ -1242,10 +1289,10 @@ impl D3dPipeline {
                 },
             };
             let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
-            self.video_device
+            o.video_device
                 .CreateVideoProcessorInputView(
                     &input_res,
-                    &self.vp_enum,
+                    &o.vp_enum,
                     &raw const input_view_desc,
                     Some(&raw mut input_view),
                 )
@@ -1253,7 +1300,7 @@ impl D3dPipeline {
             let input_view =
                 input_view.ok_or_else(|| "视频处理器输入视图为空".to_string())?;
 
-            let back_buffer: ID3D11Texture2D = self
+            let back_buffer: ID3D11Texture2D = o
                 .swap_chain
                 .GetBuffer(0)
                 .map_err(|e| format!("获取交换链后台画布失败: {e}"))?;
@@ -1267,10 +1314,10 @@ impl D3dPipeline {
                 },
             };
             let mut output_view: Option<ID3D11VideoProcessorOutputView> = None;
-            self.video_device
+            o.video_device
                 .CreateVideoProcessorOutputView(
                     &output_res,
-                    &self.vp_enum,
+                    &o.vp_enum,
                     &raw const output_view_desc,
                     Some(&raw mut output_view),
                 )
@@ -1279,10 +1326,10 @@ impl D3dPipeline {
                 output_view.ok_or_else(|| "视频处理器输出视图为空".to_string())?;
 
             let blt_res = blt_single_stream(
-                &self.video_context,
-                &self.vp,
+                &o.video_context,
+                &o.vp,
                 &output_view,
-                self.frame_counter,
+                frame_counter,
                 input_view,
             );
             // 先释放视图和后备缓冲再检查结果/呈递，保证绝不遗留 COM 引用
@@ -1293,13 +1340,13 @@ impl D3dPipeline {
             drop(input_tex);
             blt_res?;
 
-            let hr = self.swap_chain.Present(0, DXGI_PRESENT(0));
+            let hr = o.swap_chain.Present(0, DXGI_PRESENT(0));
             if hr.is_err() {
                 return Err(format!("呈递 D3D11 交换链画面失败: {hr:?}"));
             }
-            self.frame_counter = self.frame_counter.wrapping_add(1);
-            Ok(())
         }
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        Ok(())
     }
 }
 
@@ -1327,7 +1374,7 @@ unsafe fn blt_single_stream(
 #[cfg(target_os = "windows")]
 fn refresh_diagnostics(pipeline: &D3dPipeline, shared: &SharedWorkerState) {
     let mut diag = VideoDiagnostics {
-        engine_label: ENGINE_LABEL,
+        engine_label: ENGINE_LABEL.to_string(),
         native_size: Some((
             pipeline.format.visible_width(),
             pipeline.format.visible_height(),

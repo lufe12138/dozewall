@@ -65,7 +65,15 @@ use windows::core::{BSTR, HSTRING, Interface, PCWSTR, implement, w};
 #[derive(Debug, Clone, Default)]
 pub struct VideoDiagnostics {
     /// 当前生效的视频播放引擎标识（例如 D3D11 零拷贝直出 或 MediaEngine 全能引擎）。
-    pub engine_label: &'static str,
+    pub engine_label: String,
+    /// 独立视频工作子进程的 PID（若以独立子进程模式运行）。
+    pub worker_pid: Option<u32>,
+    /// 独立视频工作子进程的专用工作集内存（字节，任务管理器口径）。
+    pub worker_private_working_set_bytes: Option<u64>,
+    /// 独立视频工作子进程的总工作集内存（字节）。
+    pub worker_working_set_bytes: Option<u64>,
+    /// 独立视频工作子进程的专用提交虚拟内存（字节）。
+    pub worker_private_commit_bytes: Option<u64>,
     /// 视频原生宽高像素（例如 3840x2160）。
     pub native_size: Option<(u32, u32)>,
     /// 目标屏幕物理宽高像素（例如 2560x1440）。
@@ -433,7 +441,7 @@ impl MfVideoSession {
     /// 采集当前视频会话的真实分辨率、显卡型号与本地/共享显存使用情况。
     pub fn query_diagnostics(&self) -> VideoDiagnostics {
         let mut diag = VideoDiagnostics {
-            engine_label: "MediaEngine 全能引擎 (IMFMediaEngine)",
+            engine_label: "MediaEngine 全能引擎 (IMFMediaEngine)".to_string(),
             target_size: (self.placement.width, self.placement.height),
             ..Default::default()
         };

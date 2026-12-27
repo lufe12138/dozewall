@@ -36,8 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GWL_EXSTYLE, GWLP_USERDATA, GetClientRect, GetParent,
     GetWindowLongPtrW, GetWindowRect, HWND_TOP, IDC_ARROW, IsWindow, LWA_ALPHA, LoadCursorW,
     MONITORINFOF_PRIMARY, RegisterClassW, SMTO_NORMAL, SPI_SETDESKWALLPAPER, SW_SHOWNA,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
-    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_ERASEBKGND,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageTimeoutW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, WM_ERASEBKGND,
     WM_PAINT, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
 };
@@ -756,7 +757,7 @@ fn ensure_display_canvas_mounted(
         )
         .map_err(|e| PlatformError::new(format!("调整壁纸窗口图层顺序与尺寸失败: {e}")))?;
 
-        // 若该屏幕当前有正在显示的 DirectComposition 视频窗口，同步校准其坐标（应对主副屏平移）
+        // 若该屏幕当前有正在显示的独立视频子窗口，异步同步校准其坐标（跨进程绝不阻塞主循环）
         if let Some(vid_raw) = active_video_raw {
             let vid_hwnd = HWND(vid_raw as *mut c_void);
             if IsWindow(Some(vid_hwnd)).as_bool() {
@@ -767,7 +768,7 @@ fn ensure_display_canvas_mounted(
                     top_left.y,
                     display.bounds.width as i32,
                     display.bounds.height as i32,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
                 );
             }
         }

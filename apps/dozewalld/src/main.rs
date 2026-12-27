@@ -21,6 +21,7 @@ use dozewall_platform_win::runtime::{
 use dozewall_platform_win::tray::{
     TrayMenuAction, WinSystemTray, show_error_dialog, show_info_dialog,
 };
+use dozewall_platform_win::video_worker::{VIDEO_WORKER_CLI_FLAG, run_video_worker_process};
 
 const MAX_RECENT_EVENTS: usize = 10;
 
@@ -244,7 +245,7 @@ where
             .map(|b| format!("{:.1} MiB", bytes_to_mib(b)))
             .unwrap_or_else(|| "不支持(旧版系统)".to_string());
         lines.push(format!(
-            "进程系统内存: 专用工作集(任务管理器口径) = {pws} | 总工作集 = {:.1} MiB | 专用提交 = {:.1} MiB",
+            "主守护进程内存 (dozewalld): 专用工作集 = {pws} | 总工作集 = {:.1} MiB | 专用提交 = {:.1} MiB",
             bytes_to_mib(mem.working_set_bytes),
             bytes_to_mib(mem.private_commit_bytes)
         ));
@@ -287,6 +288,23 @@ where
                     .gpu_non_local_usage_bytes
                     .map(|b| format!("{:.1} MiB", bytes_to_mib(b)))
                     .unwrap_or_else(|| "未知".to_string());
+                if let Some(pid) = diag.worker_pid {
+                    let wpws = diag
+                        .worker_private_working_set_bytes
+                        .map(|b| format!("{:.1} MiB", bytes_to_mib(b)))
+                        .unwrap_or_else(|| "未知".to_string());
+                    let wws = diag
+                        .worker_working_set_bytes
+                        .map(|b| format!("{:.1} MiB", bytes_to_mib(b)))
+                        .unwrap_or_else(|| "未知".to_string());
+                    let wcommit = diag
+                        .worker_private_commit_bytes
+                        .map(|b| format!("{:.1} MiB", bytes_to_mib(b)))
+                        .unwrap_or_else(|| "未知".to_string());
+                    lines.push(format!(
+                        "  视频解码子进程 (PID {pid}): 专用工作集 = {wpws} | 总工作集 = {wws} | 专用提交 = {wcommit}"
+                    ));
+                }
                 lines.push(format!("  视频播放内核: {}", diag.engine_label));
                 lines.push(format!(
                     "  视频分辨率: {res_str} -> 目标屏幕: {}x{}",
@@ -298,6 +316,8 @@ where
                 lines.push(format!(
                     "  进程显卡显存: 专用显存已用 = {local_used} | 系统共享显存已用 = {non_local_used}"
                 ));
+            } else if snap.target_state == RenderState::SuspendedZeroVram {
+                lines.push("  视频解码子进程: 已退出（显卡驱动内存与显存已 100% 归还系统）".to_string());
             }
         }
     }
@@ -338,8 +358,13 @@ fn sync_state_transitions<H, P>(
                 let mem_hint = if next_state == RenderState::SuspendedZeroVram {
                     query_process_memory_snapshot()
                         .and_then(|m| m.private_working_set_bytes)
-                        .map(|b| format!("，当前内存 {:.1} MiB", bytes_to_mib(b)))
-                        .unwrap_or_default()
+                        .map(|b| {
+                            format!(
+                                "，主进程内存 {:.1} MiB（视频子进程已退出，显存归零）",
+                                bytes_to_mib(b)
+                            )
+                        })
+                        .unwrap_or_else(|| "（视频子进程已退出，显存归零）".to_string())
                 } else {
                     String::new()
                 };
@@ -373,6 +398,14 @@ fn sync_state_transitions<H, P>(
 }
 
 fn main() -> ExitCode {
+    // 内部独立视频解码工作子进程入口（不附着终端、不注册系统托盘、退出即 100% 释放驱动内存与显存）
+    if std::env::args().nth(1).as_deref() == Some(VIDEO_WORKER_CLI_FLAG) {
+        return match run_video_worker_process() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
+
     try_attach_parent_console();
 
     let cli = match parse_cli_args() {

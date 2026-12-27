@@ -14,6 +14,7 @@ mod mf_video;
 pub mod runtime;
 pub mod surface_registry;
 pub mod tray;
+pub mod video_worker;
 mod wic_image;
 
 use desktop_host::WinDesktopLayerHost;
