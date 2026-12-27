@@ -1,10 +1,12 @@
-//! Windows 系统托盘图标、原生右键菜单与诊断弹窗（零外部图标文件、零 UI 框架常驻）。
+//! Windows 系统托盘图标、高分屏自定义浮窗菜单入口与诊断弹窗（零 WebView、零 GPU 驱动常驻）。
 //!
-//! - 在内存中绘制一枚 32×32 ARGB 极简圆角屏幕播放图标，无需携带外部 `.ico` 资源文件；
+//! - 优先加载内嵌多分辨率 1A 液态玻璃图标资源，无资源时回退内存绘制 32×32 ARGB 图标；
 //! - 支持 `explorer.exe` 重启收到 `TaskbarCreated` 后自动重新挂载托盘图标；
-//! - 提供原生 Win32 右键菜单（状态预览、暂停/恢复、查看实时内存与休眠日志、遮挡与游戏休眠开关、重新校准、安全退出）。
+//! - 右键菜单交由 [`crate::tray_menu`] 渲染与管理中心视觉一致的原生现代浮窗。
 
 use dozewall_core::traits::PlatformError;
+
+use crate::tray_menu::{TrayMenuState, show_custom_tray_menu};
 
 #[cfg(target_os = "windows")]
 use std::ffi::c_void;
@@ -13,7 +15,7 @@ use std::ffi::c_void;
 use crate::runtime::{WM_DOZEWALL_TRAY_CALLBACK, watcher_hwnd_raw};
 
 #[cfg(target_os = "windows")]
-use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, HWND};
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
@@ -28,11 +30,8 @@ use windows::Win32::UI::Shell::{
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, MB_ICONINFORMATION, MB_ICONWARNING,
-    MB_OK, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW,
-    SetForegroundWindow, SetMenuDefaultItem, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, WM_NULL,
+    CreateIconIndirect, DestroyIcon, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MessageBoxW,
 };
 #[cfg(target_os = "windows")]
 use windows::core::{BOOL, HSTRING, PCWSTR};
@@ -51,23 +50,6 @@ pub enum TrayMenuAction {
 
 #[cfg(target_os = "windows")]
 const TRAY_ICON_UID: u32 = 0xD02E;
-
-#[cfg(target_os = "windows")]
-const CMD_STATUS_HEADER: usize = 1000;
-#[cfg(target_os = "windows")]
-const CMD_OPEN_MANAGER: usize = 1006;
-#[cfg(target_os = "windows")]
-const CMD_TOGGLE_PAUSE: usize = 1001;
-#[cfg(target_os = "windows")]
-const CMD_SHOW_DIAGNOSTICS: usize = 1002;
-#[cfg(target_os = "windows")]
-const CMD_TOGGLE_OCCLUSION: usize = 1003;
-#[cfg(target_os = "windows")]
-const CMD_TOGGLE_GAME_SUSPEND: usize = 1004;
-#[cfg(target_os = "windows")]
-const CMD_REATTACH_DESKTOP: usize = 1005;
-#[cfg(target_os = "windows")]
-const CMD_QUIT: usize = 1099;
 
 /// Windows 右下角系统托盘控制器（RAII 管理图标句柄与托盘注销）。
 pub struct WinSystemTray {
@@ -89,7 +71,7 @@ impl WinSystemTray {
                 return Err(PlatformError::new("主消息监听窗口未初始化，无法注册系统托盘"));
             }
             let hwnd = HWND(raw as *mut c_void);
-            let hicon = load_embedded_tray_icon().or_else(|_| create_dozewall_tray_icon())?;
+            let hicon = load_tray_icon_sized(32)?;
             let mut tray = Self {
                 hwnd,
                 hicon,
@@ -141,118 +123,9 @@ impl WinSystemTray {
         }
     }
 
-    /// 在鼠标当前位置弹出原生右键菜单并返回用户选中的操作。
-    pub fn show_context_menu(
-        &self,
-        status_line: &str,
-        is_manual_paused: bool,
-        pause_on_occluded: bool,
-        release_on_game: bool,
-    ) -> Option<TrayMenuAction> {
-        #[cfg(target_os = "windows")]
-        unsafe {
-            let Ok(hmenu) = CreatePopupMenu() else {
-                return None;
-            };
-
-            let status_h = HSTRING::from(status_line);
-            let open_ui_h = HSTRING::from("打开管理中心...");
-            let pause_h = HSTRING::from(if is_manual_paused {
-                "恢复壁纸播放"
-            } else {
-                "暂停壁纸播放"
-            });
-            let diag_h = HSTRING::from("查看运行状态与内存体检...");
-            let occ_h = HSTRING::from("窗口遮挡时自动暂停");
-            let game_h = HSTRING::from("全屏游戏时释放显存");
-            let reattach_h = HSTRING::from("重新校准桌面壁纸层");
-            let quit_h = HSTRING::from("退出并恢复原桌面");
-
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING | MF_GRAYED,
-                CMD_STATUS_HEADER,
-                PCWSTR(status_h.as_ptr()),
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(hmenu, MF_STRING, CMD_OPEN_MANAGER, PCWSTR(open_ui_h.as_ptr()));
-            let _ = SetMenuDefaultItem(hmenu, CMD_OPEN_MANAGER as u32, 0);
-            let _ = AppendMenuW(hmenu, MF_STRING, CMD_TOGGLE_PAUSE, PCWSTR(pause_h.as_ptr()));
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                CMD_SHOW_DIAGNOSTICS,
-                PCWSTR(diag_h.as_ptr()),
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-
-            let occ_flags = if pause_on_occluded {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(hmenu, occ_flags, CMD_TOGGLE_OCCLUSION, PCWSTR(occ_h.as_ptr()));
-
-            let game_flags = if release_on_game {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(
-                hmenu,
-                game_flags,
-                CMD_TOGGLE_GAME_SUSPEND,
-                PCWSTR(game_h.as_ptr()),
-            );
-            let _ = AppendMenuW(
-                hmenu,
-                MF_STRING,
-                CMD_REATTACH_DESKTOP,
-                PCWSTR(reattach_h.as_ptr()),
-            );
-            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(hmenu, MF_STRING, CMD_QUIT, PCWSTR(quit_h.as_ptr()));
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&raw mut pt);
-            // 微软官方文档要求：托盘弹窗前必须先 SetForegroundWindow，结束后 PostMessage(WM_NULL)，
-            // 否则点击菜单外部时菜单无法正常自动收起。
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(
-                hmenu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                None,
-                self.hwnd,
-                None,
-            );
-            let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            let _ = DestroyMenu(hmenu);
-
-            match cmd.0 as usize {
-                CMD_OPEN_MANAGER => Some(TrayMenuAction::OpenManager),
-                CMD_TOGGLE_PAUSE => Some(TrayMenuAction::TogglePause),
-                CMD_SHOW_DIAGNOSTICS => Some(TrayMenuAction::ShowDiagnostics),
-                CMD_TOGGLE_OCCLUSION => Some(TrayMenuAction::ToggleOcclusionPause),
-                CMD_TOGGLE_GAME_SUSPEND => Some(TrayMenuAction::ToggleGameSuspend),
-                CMD_REATTACH_DESKTOP => Some(TrayMenuAction::ReattachDesktop),
-                CMD_QUIT => Some(TrayMenuAction::Quit),
-                _ => None,
-            }
-        }
-
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = (
-                status_line,
-                is_manual_paused,
-                pause_on_occluded,
-                release_on_game,
-                TrayMenuAction::Quit,
-            );
-            None
-        }
+    /// 在鼠标当前位置弹出 DozeWall 现代高分屏自定义托盘浮窗菜单，并返回用户选中的操作。
+    pub fn show_context_menu(&self, state: &TrayMenuState) -> Option<TrayMenuAction> {
+        show_custom_tray_menu(state)
     }
 
     #[cfg(target_os = "windows")]
@@ -350,10 +223,15 @@ fn build_notify_data(hwnd: HWND, hicon: HICON, tip: &str) -> NOTIFYICONDATAW {
     }
 }
 
-/// 优先从当前可执行文件内嵌资源（ID = 1，`dozewall.ico`）加载 1A 液态玻璃原生高清托盘图标；
+/// 优先从当前可执行文件内嵌资源（ID = 1，`dozewall.ico`）按目标像素尺寸加载 1A 液态玻璃原生高清图标；
 /// 若未内嵌资源（例如裸跑调试构建）则回退到内存绘制的 32×32 ARGB 图标。
 #[cfg(target_os = "windows")]
-fn load_embedded_tray_icon() -> Result<HICON, PlatformError> {
+pub(crate) fn load_tray_icon_sized(size: i32) -> Result<HICON, PlatformError> {
+    load_embedded_tray_icon(size).or_else(|_| create_dozewall_tray_icon())
+}
+
+#[cfg(target_os = "windows")]
+fn load_embedded_tray_icon(size: i32) -> Result<HICON, PlatformError> {
     unsafe {
         let hinstance = GetModuleHandleW(None)
             .map_err(|e| PlatformError::new(format!("获取模块句柄失败: {e}")))?;
@@ -361,8 +239,8 @@ fn load_embedded_tray_icon() -> Result<HICON, PlatformError> {
             Some(hinstance.into()),
             PCWSTR(std::ptr::without_provenance::<u16>(1)),
             IMAGE_ICON,
-            32,
-            32,
+            size,
+            size,
             LR_DEFAULTCOLOR,
         )
         .map_err(|e| PlatformError::new(format!("加载内嵌托盘图标资源失败: {e}")))?;

@@ -28,6 +28,7 @@ use dozewall_platform_win::runtime::{
 use dozewall_platform_win::tray::{
     TrayMenuAction, WinSystemTray, show_error_dialog, show_info_dialog,
 };
+use dozewall_platform_win::tray_menu::{TrayMenuState, TrayStatusTone};
 use dozewall_platform_win::video_worker::{VIDEO_WORKER_CLI_FLAG, run_video_worker_process};
 
 use crate::diagnostics::{
@@ -482,6 +483,9 @@ fn main() -> ExitCode {
         pws_label,
     );
 
+    let mut ui_theme = initial_config.ui.theme;
+    let mut ui_accent = initial_config.ui.accent;
+
     let (mut tray, mut tray_status_note) = if initial_config.ui.show_tray_icon {
         match WinSystemTray::new("DozeWall - 正在运行") {
             Ok(t) => (
@@ -679,6 +683,8 @@ fn main() -> ExitCode {
                     }
                     UiToDaemonCommand::ReloadExtensions => {
                         let cfg = AppConfig::load_default_or_fallback();
+                        ui_theme = cfg.ui.theme;
+                        ui_accent = cfg.ui.accent;
                         playlist_ctrl.reload(&cfg);
                         if cfg.ui.show_tray_icon && tray.is_none() {
                             match WinSystemTray::new("DozeWall - 运行中") {
@@ -739,21 +745,42 @@ fn main() -> ExitCode {
         }
         WinDesktopEvent::TrayContextMenuRequested => {
             let status_header = if last_tray_tip.is_empty() {
-                "DozeWall - 运行中".to_string()
+                "运行中".to_string()
             } else {
-                last_tray_tip.clone()
+                last_tray_tip
+                    .strip_prefix("DozeWall - ")
+                    .unwrap_or(&last_tray_tip)
+                    .to_string()
             };
             let policy = coordinator.power_policy();
             let manual_paused = coordinator.is_manual_paused();
+            let memory_badge = query_process_memory_snapshot()
+                .and_then(|m| m.private_working_set_bytes)
+                .map(|b| format!("{:.1} MB", bytes_to_mb(b)))
+                .unwrap_or_default();
+            let status_tone = if manual_paused
+                || status_header.contains("休眠")
+                || status_header.contains("暂停")
+            {
+                TrayStatusTone::Paused
+            } else if status_header.contains("待机") {
+                TrayStatusTone::Idle
+            } else {
+                TrayStatusTone::Active
+            };
+            let menu_state = TrayMenuState {
+                status_label: status_header,
+                memory_badge,
+                version_label: format!("v{}", env!("CARGO_PKG_VERSION")),
+                status_tone,
+                is_manual_paused: manual_paused,
+                pause_on_occluded: policy.pause_when_occluded,
+                release_on_game: policy.release_vram_on_fullscreen_game,
+                theme: ui_theme,
+                accent: ui_accent,
+            };
 
-            let action = tray.as_ref().and_then(|t| {
-                t.show_context_menu(
-                    &status_header,
-                    manual_paused,
-                    policy.pause_when_occluded,
-                    policy.release_vram_on_fullscreen_game,
-                )
-            });
+            let action = tray.as_ref().and_then(|t| t.show_context_menu(&menu_state));
 
             if let Some(action) = action {
                 match action {
