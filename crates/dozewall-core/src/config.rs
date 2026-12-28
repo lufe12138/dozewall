@@ -354,6 +354,9 @@ pub struct AppConfig {
     /// Windows 本机桌面图标显隐与双击切换偏好（不参与跨设备同步）。
     #[serde(default)]
     pub desktop_icons: DesktopIconPreferences,
+    /// Windows 本机偏好：设置静态壁纸时是否顺便同步写入系统原生桌面壁纸，并在退出后台时自动还原（默认关闭，不参与跨设备同步）。
+    #[serde(default)]
+    pub sync_static_to_system_wallpaper: bool,
     /// 登录系统时是否静默自启后台。
     #[serde(default)]
     pub autostart_enabled: bool,
@@ -388,6 +391,7 @@ impl Default for AppConfig {
             power_policy: PowerPolicy::default(),
             ui: UiPreferences::default(),
             desktop_icons: DesktopIconPreferences::default(),
+            sync_static_to_system_wallpaper: false,
             autostart_enabled: false,
             onboarding_completed: false,
             updates: UpdatePreferences::default(),
@@ -705,6 +709,7 @@ mod tests {
         assert!(!migrated.desktop_icons.hide_desktop_icons);
         assert!(!migrated.desktop_icons.double_click_toggle);
         assert!(migrated.desktop_icons.restore_on_exit);
+        assert!(!migrated.sync_static_to_system_wallpaper);
         assert_eq!(migrated.extensions.daynight_mode, DayNightMode::SystemTheme);
         assert_eq!(migrated.extensions.playlist_scope, PlaylistScope::AllLibrary);
         assert!(migrated.extensions.playlist_wallpaper_ids.is_empty());

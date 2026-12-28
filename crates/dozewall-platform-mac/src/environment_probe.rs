@@ -7,7 +7,11 @@
 
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
+#[cfg(target_os = "macos")]
+use dozewall_core::debounce::FullscreenDebouncer;
 #[cfg(any(target_os = "macos", test))]
 use dozewall_core::model::DisplayBounds;
 use dozewall_core::model::{DisplayEnvironment, DisplayInfo, SystemEnvironment};
@@ -101,11 +105,14 @@ pub(crate) fn evaluate_display_occlusion(
 
 /// macOS 环境探测器。
 #[derive(Default)]
-pub struct MacEnvironmentProbe;
+pub struct MacEnvironmentProbe {
+    #[cfg(target_os = "macos")]
+    fullscreen_debouncer: FullscreenDebouncer,
+}
 
 impl MacEnvironmentProbe {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 }
 
@@ -134,7 +141,14 @@ impl EnvironmentProbe for MacEnvironmentProbe {
         #[cfg(target_os = "macos")]
         {
             let windows = mac_impl::enumerate_normal_layer_windows();
-            Ok(evaluate_display_occlusion(display.bounds, &windows))
+            let mut env = evaluate_display_occlusion(display.bounds, &windows);
+            // 持续全屏达到 2 秒才上报深度休眠（期间仍保持 is_occluded = true 暂停解码，避免瞬时遮罩误拆窗）
+            env.has_fullscreen_game = self.fullscreen_debouncer.observe(
+                &display.id,
+                env.has_fullscreen_game,
+                Instant::now(),
+            );
+            Ok(env)
         }
 
         #[cfg(not(target_os = "macos"))]

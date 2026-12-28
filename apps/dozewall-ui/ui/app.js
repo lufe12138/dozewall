@@ -1231,6 +1231,16 @@
             : "右键托盘可快速暂停、查看资源占用、打开本界面或退出恢复原桌面";
       }
     }
+    const winCompatSection = $("#windows-wallpaper-compat-section");
+    if (winCompatSection) {
+      const showWinCompat = state.platform !== "macos";
+      winCompatSection.style.display = showWinCompat ? "block" : "none";
+      if (showWinCompat) {
+        $("#sync-static-sys-wp-toggle").checked = Boolean(
+          state.config.sync_static_to_system_wallpaper
+        );
+      }
+    }
     const winIconsSection = $("#windows-desktop-icons-section");
     if (winIconsSection) {
       const showWinIcons = state.platform !== "macos";
@@ -2241,6 +2251,25 @@
       { restore_on_exit: e.target.checked },
       e.target.checked ? "已开启退出软件时自动恢复桌面图标" : "已关闭退出时自动恢复桌面图标"
     );
+  });
+
+  $("#sync-static-sys-wp-toggle").addEventListener("change", async (e) => {
+    if (!state.config) return;
+    const enabled = e.target.checked;
+    try {
+      const res = await invoke("set_static_system_wallpaper_sync", { enabled });
+      if (res?.config) state.config = res.config;
+      if (res?.diagnostics) state.diagnostics = res.diagnostics;
+      renderGeneralView();
+      showToast(
+        enabled
+          ? "已开启静态壁纸同步写入 Windows 系统桌面（退出自动还原）"
+          : "已关闭并还原 Windows 系统原生壁纸"
+      );
+    } catch (err) {
+      renderGeneralView();
+      showToast(`切换系统桌面同步失败：${err.message}`);
+    }
   });
 
   $("#shutdown-daemon-btn").addEventListener("click", async () => {

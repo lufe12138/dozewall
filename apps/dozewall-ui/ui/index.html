@@ -288,7 +288,7 @@
               <div class="plate-row">
                 <div class="row-text">
                   <div class="row-title">全屏游戏与锁屏时释放显存</div>
-                  <div class="row-desc">仅退出被游戏覆盖那块屏幕的视频子进程，旁边可见副屏不受影响</div>
+                  <div class="row-desc">持续全屏约 2 秒后退出对应屏的视频子进程释放显存（静态图不拆窗），避免瞬时截屏遮罩误触发，旁边可见副屏不受影响</div>
                 </div>
                 <label class="switch"><input type="checkbox" checked id="policy-game" /><span class="slider"></span></label>
               </div>
@@ -718,6 +718,19 @@
                   <div class="row-desc">彻底停止 dozewalld 后台进程、释放全部显存并恢复系统原生桌面</div>
                 </div>
                 <button class="btn btn-danger" id="shutdown-daemon-btn">停止后台守护</button>
+              </div>
+            </div>
+
+            <div id="windows-wallpaper-compat-section">
+              <div class="group-heading"><span>Windows 桌面兼容</span></div>
+              <div class="plate">
+                <div class="plate-row">
+                  <div class="row-text">
+                    <div class="row-title">静态壁纸同步写入系统桌面</div>
+                    <div class="row-desc">开启后，设置静态图时会同步写入 Windows 原生壁纸，避免部分截屏软件穿透拍到旧桌面；切回视频、关闭开关或退出后台时自动还原原壁纸（仅本机生效）</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" id="sync-static-sys-wp-toggle" /><span class="slider"></span></label>
+                </div>
               </div>
             </div>
 

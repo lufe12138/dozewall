@@ -24,12 +24,14 @@ pub fn decide_render_state(
         return RenderState::SuspendedZeroVram;
     }
 
-    if policy.release_vram_on_fullscreen_game && display_env.has_fullscreen_game {
-        return RenderState::SuspendedZeroVram;
-    }
-
+    // 静态图片本身不启动视频解码子进程、几乎不占用显存：全屏窗口或截屏遮罩出现时保留静帧承载窗口，
+    // 避免反复拆窗重建导致闪现系统底图；锁屏/息屏时仍进入深度休眠释放位图缓冲。
     if matches!(asset.kind, WallpaperKind::StaticImage) {
         return RenderState::PausedKeepFrame;
+    }
+
+    if policy.release_vram_on_fullscreen_game && display_env.has_fullscreen_game {
+        return RenderState::SuspendedZeroVram;
     }
 
     if (policy.pause_on_battery_saver && system_env.is_battery_saver_active)
@@ -294,7 +296,8 @@ where
                 },
             },
             UiToDaemonCommand::ReloadExtensions
-            | UiToDaemonCommand::UpdateDesktopIconPreferences(_) => DaemonResponse::Ack,
+            | UiToDaemonCommand::UpdateDesktopIconPreferences(_)
+            | UiToDaemonCommand::SetStaticSystemWallpaperSync(_) => DaemonResponse::Ack,
             UiToDaemonCommand::ShutdownDaemon => match self.shutdown() {
                 Ok(()) => DaemonResponse::Ack,
                 Err(err) => DaemonResponse::Error {
@@ -1859,5 +1862,59 @@ mod tests {
             coordinator.renderer.states.get(&dev_a),
             Some(&RenderState::Playing)
         );
+    }
+
+    #[test]
+    fn static_image_stays_mounted_during_fullscreen_game_but_suspends_on_lockscreen() {
+        let dev_a = DisplayId::new("win-path:main-a");
+        let host = FakeHost {
+            displays: vec![make_display("win-path:main-a", 1, 0, 2560, 1440, true)],
+            ..Default::default()
+        };
+
+        let mut coordinator = WallpaperCoordinator::new(
+            host,
+            FakeRenderer::default(),
+            FakeProbe::default(),
+            PowerPolicy::default(),
+        );
+
+        coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
+            display_id: dev_a.clone(),
+            asset: image_asset("calm.png"),
+        });
+        assert!(coordinator.host.is_host_valid(&dev_a));
+
+        // 出现全屏游戏/全屏窗口 -> 静态图几乎零显存占用，保持静帧窗口不拆窗
+        coordinator.probe.per_display.insert(
+            dev_a.clone(),
+            DisplayEnvironment {
+                is_occluded: true,
+                has_fullscreen_game: true,
+            },
+        );
+        coordinator.refresh_environment_states().unwrap();
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).target_state,
+            RenderState::PausedKeepFrame
+        );
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).resource_state,
+            ResourceState::Ready
+        );
+        assert!(coordinator.host.is_host_valid(&dev_a));
+
+        // 真正锁屏/息屏时依然释放位图与承载窗口
+        coordinator.probe.sys_env.is_session_locked_or_display_off = true;
+        coordinator.refresh_environment_states().unwrap();
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).target_state,
+            RenderState::SuspendedZeroVram
+        );
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).resource_state,
+            ResourceState::Released
+        );
+        assert!(!coordinator.host.is_host_valid(&dev_a));
     }
 }

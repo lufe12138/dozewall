@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod coordinator;
+pub mod debounce;
 pub mod hotkeys;
 pub mod ipc;
 pub mod layout;

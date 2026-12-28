@@ -146,6 +146,37 @@ mod imp {
 
     pub fn shutdown_double_click_listener() {}
 
+    /// macOS 下无需写入系统原生壁纸的空实现（macOS 截屏默认完整包含桌面层窗口）。
+    #[derive(Debug, Default)]
+    pub struct SystemWallpaperSync;
+
+    impl SystemWallpaperSync {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn is_display_synced(&self, _display_id: &DisplayId) -> bool {
+            false
+        }
+
+        pub fn sync_static_wallpaper(
+            &mut self,
+            _display: &dozewall_core::model::DisplayInfo,
+            _path: &std::path::Path,
+            _scale_mode: dozewall_core::model::ScaleMode,
+        ) -> Result<bool, PlatformError> {
+            Ok(false)
+        }
+
+        pub fn restore_display(&mut self, _display_id: &DisplayId) -> Result<bool, PlatformError> {
+            Ok(false)
+        }
+
+        pub fn restore_all(&mut self) -> Result<bool, PlatformError> {
+            Ok(false)
+        }
+    }
+
     fn to_mac_tray_state(s: &DaemonTrayState) -> MacTrayState {
         MacTrayState {
             status_label: s.status_label.clone(),
@@ -238,6 +269,7 @@ mod imp {
         local_time_hms, query_process_memory_snapshot, request_quit,
         schedule_diagnostics_snapshot_ms, spawn_sibling_executable, try_attach_parent_console,
     };
+    pub use dozewall_platform_win::system_wallpaper::WinSystemWallpaperSync as SystemWallpaperSync;
     use dozewall_platform_win::tray::{TrayMenuAction, WinSystemTray};
     pub use dozewall_platform_win::tray::{show_error_dialog, show_info_dialog};
     use dozewall_platform_win::tray_menu::{TrayMenuState, TrayStatusTone};

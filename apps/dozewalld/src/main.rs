@@ -27,9 +27,10 @@ use crate::diagnostics::{
 };
 use crate::platform::{
     DaemonEvent, DaemonTrayAction, DaemonTrayState, LocalIpcServer, PlatformRenderer,
-    PlatformTray, ProcessGuard, SingleInstanceGuard, close_sibling_ui_windows, create_backend,
-    host_mode_label, is_desktop_icons_hidden, is_system_dark_mode, local_minutes_of_day,
-    maybe_run_video_worker_from_args, query_process_memory_snapshot, request_quit, run_event_loop,
+    PlatformTray, ProcessGuard, SingleInstanceGuard, SystemWallpaperSync,
+    close_sibling_ui_windows, create_backend, host_mode_label, is_desktop_icons_hidden,
+    is_system_dark_mode, local_minutes_of_day, maybe_run_video_worker_from_args,
+    query_process_memory_snapshot, request_quit, run_event_loop,
     schedule_diagnostics_snapshot_ms, send_ipc_command, set_desktop_icons_hidden,
     set_double_click_toggle_enabled, show_error_dialog, show_info_dialog,
     shutdown_double_click_listener, spawn_sibling_executable, sync_double_click_foreground_state,
@@ -203,6 +204,105 @@ fn persist_desktop_icon_prefs(prefs: DesktopIconPreferences) {
     cfg.desktop_icons = prefs;
     if let Err(err) = cfg.save_default() {
         eprintln!("警告: 持久化桌面图标偏好失败: {err}");
+    }
+}
+
+fn persist_static_sys_wallpaper_sync(enabled: bool) {
+    let mut cfg = AppConfig::load_default_or_fallback();
+    cfg.sync_static_to_system_wallpaper = enabled;
+    if let Err(err) = cfg.save_default() {
+        eprintln!("警告: 持久化系统静态壁纸同步偏好失败: {err}");
+    }
+}
+
+/// 按当前调度器中的各屏静态壁纸配置，幂等同步或还原 Windows 系统原生桌面壁纸。
+fn reconcile_system_wallpapers<H, P>(
+    coordinator: &mut WallpaperCoordinator<H, PlatformRenderer, P>,
+    sys_wp_sync: &mut SystemWallpaperSync,
+    enabled: bool,
+    recent_events: &mut VecDeque<DaemonEventEntry>,
+) -> Result<(), String>
+where
+    H: DesktopLayerHost,
+    P: EnvironmentProbe,
+{
+    if !enabled {
+        return match sys_wp_sync.restore_all() {
+            Ok(true) => {
+                push_event(recent_events, "blue", "已还原 Windows 系统原生桌面壁纸", "");
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(err) => {
+                push_event(
+                    recent_events,
+                    "amber",
+                    format!("还原 Windows 系统原生壁纸未完成: {err}"),
+                    "",
+                );
+                Err(err.to_string())
+            }
+        };
+    }
+
+    let DaemonResponse::Status { displays, .. } =
+        coordinator.handle_command(UiToDaemonCommand::QueryStatus)
+    else {
+        return Ok(());
+    };
+
+    let mut first_err: Option<String> = None;
+    for snap in displays {
+        match &snap.desired_wallpaper {
+            Some(asset) if matches!(asset.kind, WallpaperKind::StaticImage) => {
+                match sys_wp_sync.sync_static_wallpaper(&snap.display, &asset.path, asset.scale_mode)
+                {
+                    Ok(true) => {
+                        push_event(
+                            recent_events,
+                            "blue",
+                            format!(
+                                "已同步静态壁纸至 Windows 系统桌面（屏幕 #{}）",
+                                snap.display.display_index
+                            ),
+                            "退出自动还原",
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        push_event(
+                            recent_events,
+                            "amber",
+                            format!("同步静态壁纸至系统桌面未生效: {err}"),
+                            "",
+                        );
+                        if first_err.is_none() {
+                            first_err = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            _ => {
+                if sys_wp_sync.is_display_synced(&snap.display.id)
+                    && let Err(err) = sys_wp_sync.restore_display(&snap.display.id)
+                {
+                    push_event(
+                        recent_events,
+                        "amber",
+                        format!(
+                            "还原屏幕 #{} 系统原生壁纸失败: {err}",
+                            snap.display.display_index
+                        ),
+                        "",
+                    );
+                }
+            }
+        }
+    }
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
     }
 }
 
@@ -440,6 +540,8 @@ fn open_manager_ui(logs: &mut VecDeque<DaemonEventEntry>) {
 fn apply_daynight_if_needed<H, P>(
     coordinator: &mut WallpaperCoordinator<H, PlatformRenderer, P>,
     daynight_ctrl: &mut DayNightController,
+    sys_wp_sync: &mut SystemWallpaperSync,
+    sync_static_sys_wp: bool,
     recent_events: &mut VecDeque<DaemonEventEntry>,
 ) -> bool
 where
@@ -472,6 +574,11 @@ where
     };
 
     let target_id = target.display.id.clone();
+    if matches!(next_asset.kind, WallpaperKind::Video { .. })
+        && sys_wp_sync.is_display_synced(&target_id)
+    {
+        let _ = sys_wp_sync.restore_display(&target_id);
+    }
     if matches!(
         coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
             display_id: target_id.clone(),
@@ -486,6 +593,12 @@ where
             format!("日夜切换（{}）-> {title}", phase.label()),
             format!("屏幕 #{}", target.display.display_index),
         );
+        let _ = reconcile_system_wallpapers(
+            coordinator,
+            sys_wp_sync,
+            sync_static_sys_wp,
+            recent_events,
+        );
         return true;
     }
     false
@@ -495,6 +608,8 @@ fn trigger_next_wallpaper_now<H, P>(
     source_label: &str,
     coordinator: &mut WallpaperCoordinator<H, PlatformRenderer, P>,
     playlist_ctrl: &mut PlaylistController,
+    sys_wp_sync: &mut SystemWallpaperSync,
+    sync_static_sys_wp: bool,
     recent_events: &mut VecDeque<DaemonEventEntry>,
 ) where
     H: DesktopLayerHost,
@@ -525,6 +640,11 @@ fn trigger_next_wallpaper_now<H, P>(
     };
 
     let target_id = target.display.id.clone();
+    if matches!(next_asset.kind, WallpaperKind::Video { .. })
+        && sys_wp_sync.is_display_synced(&target_id)
+    {
+        let _ = sys_wp_sync.restore_display(&target_id);
+    }
     if matches!(
         coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
             display_id: target_id.clone(),
@@ -538,6 +658,12 @@ fn trigger_next_wallpaper_now<H, P>(
             "blue",
             format!("已通过{source_label}切换壁纸 -> {title}"),
             format!("屏幕 #{}", target.display.display_index),
+        );
+        let _ = reconcile_system_wallpapers(
+            coordinator,
+            sys_wp_sync,
+            sync_static_sys_wp,
+            recent_events,
         );
     }
 }
@@ -840,6 +966,8 @@ fn main() -> ExitCode {
     let mut ui_theme = initial_config.ui.theme;
     let mut ui_accent = initial_config.ui.accent;
     let mut desktop_icon_prefs = initial_config.desktop_icons;
+    let mut sync_static_sys_wp = initial_config.sync_static_to_system_wallpaper;
+    let mut sys_wp_sync = SystemWallpaperSync::new();
     let mut hidden_by_dozewall = false;
     let mut hotkey_errors = sync_global_hotkeys(&initial_config.extensions);
     if initial_config.extensions.hotkeys_enabled {
@@ -859,8 +987,22 @@ fn main() -> ExitCode {
             );
         }
     }
-    if apply_daynight_if_needed(&mut coordinator, &mut daynight_ctrl, &mut recent_events) {
+    if apply_daynight_if_needed(
+        &mut coordinator,
+        &mut daynight_ctrl,
+        &mut sys_wp_sync,
+        sync_static_sys_wp,
+        &mut recent_events,
+    ) {
         applied_any = true;
+    }
+    if sync_static_sys_wp {
+        let _ = reconcile_system_wallpapers(
+            &mut coordinator,
+            &mut sys_wp_sync,
+            sync_static_sys_wp,
+            &mut recent_events,
+        );
     }
 
     // 启动时按 Windows 本机偏好应用桌面图标显隐与按需双击检测（macOS 下为无副作用空操作）
@@ -973,6 +1115,12 @@ fn main() -> ExitCode {
             if let Err(err) = coordinator.on_display_layout_changed() {
                 push_event(&mut recent_events, "red", format!("布局对齐部分失败: {err}"), "");
             }
+            let _ = reconcile_system_wallpapers(
+                &mut coordinator,
+                &mut sys_wp_sync,
+                sync_static_sys_wp,
+                &mut recent_events,
+            );
             sync_state_transitions(
                 &mut coordinator,
                 &mut tray,
@@ -988,7 +1136,13 @@ fn main() -> ExitCode {
             let _ = coordinator.refresh_environment_states();
 
             // 按需启用的「日夜 / 深浅色自动切换」扩展（处理定时时段跨越或游戏/锁屏唤醒对齐）
-            let _ = apply_daynight_if_needed(&mut coordinator, &mut daynight_ctrl, &mut recent_events);
+            let _ = apply_daynight_if_needed(
+                &mut coordinator,
+                &mut daynight_ctrl,
+                &mut sys_wp_sync,
+                sync_static_sys_wp,
+                &mut recent_events,
+            );
 
             // 按需启用的「定时轮播」扩展：仅在桌面未休眠且未暂停时按周期轮换
             if !coordinator.is_manual_paused()
@@ -1002,6 +1156,11 @@ fn main() -> ExitCode {
                 let cur_path = primary.desired_wallpaper.as_ref().map(|w| &w.path);
                 if let Some((title, next_asset)) = playlist_ctrl.poll_next(cur_path) {
                     let target_id = primary.display.id.clone();
+                    if matches!(next_asset.kind, WallpaperKind::Video { .. })
+                        && sys_wp_sync.is_display_synced(&target_id)
+                    {
+                        let _ = sys_wp_sync.restore_display(&target_id);
+                    }
                     if matches!(
                         coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
                             display_id: target_id.clone(),
@@ -1015,6 +1174,12 @@ fn main() -> ExitCode {
                             "blue",
                             format!("定时轮播切换 -> {title}"),
                             format!("屏幕 #{}", primary.display.display_index),
+                        );
+                        let _ = reconcile_system_wallpapers(
+                            &mut coordinator,
+                            &mut sys_wp_sync,
+                            sync_static_sys_wp,
+                            &mut recent_events,
                         );
                     }
                 }
@@ -1087,6 +1252,11 @@ fn main() -> ExitCode {
                     UiToDaemonCommand::SetWallpaper { display_id, asset } => {
                         let id_clone = display_id.clone();
                         let asset_clone = asset.clone();
+                        if matches!(asset_clone.kind, WallpaperKind::Video { .. })
+                            && sys_wp_sync.is_display_synced(&id_clone)
+                        {
+                            let _ = sys_wp_sync.restore_display(&id_clone);
+                        }
                         let resp = coordinator.handle_command(req.command.clone());
                         if resp == DaemonResponse::Ack {
                             persist_daemon_state(Some((&id_clone, Some(&asset_clone))), None);
@@ -1101,6 +1271,12 @@ fn main() -> ExitCode {
                                 format!("热切换壁纸 -> {name}"),
                                 "",
                             );
+                            let _ = reconcile_system_wallpapers(
+                                &mut coordinator,
+                                &mut sys_wp_sync,
+                                sync_static_sys_wp,
+                                &mut recent_events,
+                            );
                         }
                         req.respond(resp);
                     }
@@ -1110,6 +1286,7 @@ fn main() -> ExitCode {
                         if resp == DaemonResponse::Ack {
                             persist_daemon_state(Some((&id_clone, None)), None);
                             last_states.remove(&id_clone);
+                            let _ = sys_wp_sync.restore_display(&id_clone);
                             push_event(&mut recent_events, "amber", "已恢复该屏系统默认壁纸", "已释放");
                         }
                         req.respond(resp);
@@ -1186,16 +1363,53 @@ fn main() -> ExitCode {
                         }
                         req.respond(DaemonResponse::Ack);
                     }
+                    UiToDaemonCommand::SetStaticSystemWallpaperSync(next_enabled) => {
+                        let next = *next_enabled;
+                        sync_static_sys_wp = next;
+                        persist_static_sys_wallpaper_sync(next);
+                        match reconcile_system_wallpapers(
+                            &mut coordinator,
+                            &mut sys_wp_sync,
+                            sync_static_sys_wp,
+                            &mut recent_events,
+                        ) {
+                            Ok(()) => {
+                                push_event(
+                                    &mut recent_events,
+                                    "blue",
+                                    if next {
+                                        "已开启静态壁纸同步写入 Windows 系统桌面"
+                                    } else {
+                                        "已关闭静态壁纸同步写入系统桌面"
+                                    },
+                                    "",
+                                );
+                                req.respond(DaemonResponse::Ack);
+                            }
+                            Err(reason) => {
+                                req.respond(DaemonResponse::Error { reason });
+                            }
+                        }
+                    }
                     UiToDaemonCommand::ReloadExtensions => {
                         let cfg = AppConfig::load_default_or_fallback();
                         ui_theme = cfg.ui.theme;
                         ui_accent = cfg.ui.accent;
+                        sync_static_sys_wp = cfg.sync_static_to_system_wallpaper;
                         playlist_ctrl.reload(&cfg);
                         daynight_ctrl.reload(&cfg);
                         hotkey_errors = sync_global_hotkeys(&cfg.extensions);
                         let _ = apply_daynight_if_needed(
                             &mut coordinator,
                             &mut daynight_ctrl,
+                            &mut sys_wp_sync,
+                            sync_static_sys_wp,
+                            &mut recent_events,
+                        );
+                        let _ = reconcile_system_wallpapers(
+                            &mut coordinator,
+                            &mut sys_wp_sync,
+                            sync_static_sys_wp,
                             &mut recent_events,
                         );
                         if cfg.extensions.hotkeys_enabled && !hotkey_errors.is_empty() {
@@ -1317,7 +1531,13 @@ fn main() -> ExitCode {
             );
         }
         DaemonEvent::SystemThemeChanged => {
-            if apply_daynight_if_needed(&mut coordinator, &mut daynight_ctrl, &mut recent_events) {
+            if apply_daynight_if_needed(
+                &mut coordinator,
+                &mut daynight_ctrl,
+                &mut sys_wp_sync,
+                sync_static_sys_wp,
+                &mut recent_events,
+            ) {
                 sync_state_transitions(
                     &mut coordinator,
                     &mut tray,
@@ -1351,6 +1571,8 @@ fn main() -> ExitCode {
                         "全局快捷键",
                         &mut coordinator,
                         &mut playlist_ctrl,
+                        &mut sys_wp_sync,
+                        sync_static_sys_wp,
                         &mut recent_events,
                     );
                 }
@@ -1401,6 +1623,7 @@ fn main() -> ExitCode {
     drop(ipc_server);
     drop(tray);
     let _ = coordinator.handle_command(UiToDaemonCommand::ShutdownDaemon);
+    let _ = sys_wp_sync.restore_all();
 
     if let Err(err) = loop_res {
         let msg = format!("事件循环异常退出: {err}");

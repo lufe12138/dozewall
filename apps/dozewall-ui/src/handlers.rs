@@ -269,6 +269,7 @@ fn dispatch_action(
         "update_extensions" => handle_update_extensions(state, req),
         "update_ui_preferences" => handle_update_ui_preferences(state, req),
         "update_desktop_icon_preferences" => handle_update_desktop_icon_preferences(state, req),
+        "set_static_system_wallpaper_sync" => handle_set_static_system_wallpaper_sync(state, req),
         "complete_onboarding" => handle_complete_onboarding(state, req),
         "update_update_preferences" => handle_update_update_preferences(state, req),
         "check_updates" => handle_check_updates(state, req),
@@ -801,6 +802,43 @@ fn handle_update_desktop_icon_preferences(
 
     let updated = match state.update_config(|c| {
         c.desktop_icons = prefs;
+        Ok(())
+    }) {
+        Ok(c) => c,
+        Err(err) => return UiRpcResponse::err(req.id, err),
+    };
+
+    UiRpcResponse::ok(
+        req.id,
+        json!({
+            "config": updated,
+            "diagnostics": query_live_diagnostics(),
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct SetStaticSystemWallpaperSyncPayload {
+    enabled: bool,
+}
+
+fn handle_set_static_system_wallpaper_sync(
+    state: &UiAppState,
+    req: &UiRpcRequest,
+) -> UiRpcResponse {
+    let payload: SetStaticSystemWallpaperSyncPayload = match serde_json::from_value(req.payload.clone()) {
+        Ok(p) => p,
+        Err(e) => return UiRpcResponse::err(req.id, format!("静态壁纸系统同步参数错误: {e}")),
+    };
+
+    if let Ok(DaemonResponse::Error { reason }) =
+        send_command(&UiToDaemonCommand::SetStaticSystemWallpaperSync(payload.enabled))
+    {
+        return UiRpcResponse::err(req.id, reason);
+    }
+
+    let updated = match state.update_config(|c| {
+        c.sync_static_to_system_wallpaper = payload.enabled;
         Ok(())
     }) {
         Ok(c) => c,

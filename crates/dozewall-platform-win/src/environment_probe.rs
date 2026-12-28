@@ -6,6 +6,8 @@
 //! - 自动跳过系统桌面/任务栏、工具浮窗（`WS_EX_TOOLWINDOW`）、透明鼠标穿透层以及本进程自身窗口，避免第三方透明顶栏或挂件误触发暂停；
 //! - 严格按单块屏幕覆盖比例计算网格遮挡（>= 95% 触发暂停保帧）与全屏游戏归属（覆盖该屏幕 >= 98% 且满足全屏/无边框条件才让该屏深度休眠，绝不误伤可见副屏）。
 
+#[cfg(target_os = "windows")]
+use dozewall_core::debounce::FullscreenDebouncer;
 use dozewall_core::model::{DisplayBounds, DisplayEnvironment, DisplayInfo, SystemEnvironment};
 use dozewall_core::traits::{EnvironmentProbe, PlatformError};
 
@@ -175,6 +177,8 @@ pub struct WinEnvironmentProbe {
     cached_quns_fullscreen: bool,
     #[cfg(target_os = "windows")]
     last_window_scan: Option<Instant>,
+    #[cfg(target_os = "windows")]
+    fullscreen_debouncer: FullscreenDebouncer,
 }
 
 impl WinEnvironmentProbe {
@@ -233,11 +237,18 @@ impl EnvironmentProbe for WinEnvironmentProbe {
         #[cfg(target_os = "windows")]
         {
             self.ensure_fresh_window_snapshot();
-            Ok(evaluate_display_environment(
+            let mut env = evaluate_display_environment(
                 display.bounds,
                 &self.cached_windows,
                 self.cached_quns_fullscreen,
-            ))
+            );
+            // 持续全屏达到 2 秒才上报深度休眠（期间仍保持 is_occluded = true 暂停解码，避免瞬时遮罩误拆窗）
+            env.has_fullscreen_game = self.fullscreen_debouncer.observe(
+                &display.id,
+                env.has_fullscreen_game,
+                Instant::now(),
+            );
+            Ok(env)
         }
 
         #[cfg(not(target_os = "windows"))]

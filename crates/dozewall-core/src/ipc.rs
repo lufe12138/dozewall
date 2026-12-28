@@ -40,6 +40,8 @@ pub enum UiToDaemonCommand {
     ReloadExtensions,
     /// 更新 Windows 本机桌面图标隐藏、双击空白处切换与退出自动恢复偏好（实时生效并持久化）。
     UpdateDesktopIconPreferences(DesktopIconPreferences),
+    /// 开关 Windows 本机「静态壁纸同步写入系统桌面（退出自动还原）」偏好（实时生效并持久化）。
+    SetStaticSystemWallpaperSync(bool),
     /// 请求常驻后台安全退出并清理所有桌面挂载窗口。
     ShutdownDaemon,
 }

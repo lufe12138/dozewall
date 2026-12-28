@@ -18,6 +18,7 @@ pub mod media_renderer;
 mod mf_video;
 pub mod runtime;
 pub mod surface_registry;
+pub mod system_wallpaper;
 pub mod tray;
 pub mod tray_menu;
 pub mod video_worker;
