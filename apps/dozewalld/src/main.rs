@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use dozewall_core::config::{AccentColor, AppConfig, ThemeMode};
+use dozewall_core::config::{AccentColor, AppConfig, DesktopIconPreferences, ThemeMode};
 use dozewall_core::coordinator::WallpaperCoordinator;
 use dozewall_core::ipc::{DaemonEventEntry, DaemonResponse, UiToDaemonCommand};
 use dozewall_core::model::{
@@ -24,10 +24,12 @@ use crate::diagnostics::{
 };
 use crate::platform::{
     DaemonEvent, DaemonTrayAction, DaemonTrayState, LocalIpcServer, PlatformRenderer,
-    PlatformTray, ProcessGuard, SingleInstanceGuard, create_backend, host_mode_label,
-    maybe_run_video_worker_from_args, query_process_memory_snapshot, request_quit, run_event_loop,
-    schedule_diagnostics_snapshot_ms, send_ipc_command, show_error_dialog, show_info_dialog,
-    spawn_sibling_executable, tray_mounted_note, try_attach_parent_console,
+    PlatformTray, ProcessGuard, SingleInstanceGuard, close_sibling_ui_windows, create_backend,
+    host_mode_label, is_desktop_icons_hidden, maybe_run_video_worker_from_args,
+    query_process_memory_snapshot, request_quit, run_event_loop, schedule_diagnostics_snapshot_ms,
+    send_ipc_command, set_desktop_icons_hidden, set_double_click_toggle_enabled, show_error_dialog,
+    show_info_dialog, shutdown_double_click_listener, spawn_sibling_executable,
+    sync_double_click_foreground_state, tray_mounted_note, try_attach_parent_console,
 };
 use crate::playlist::PlaylistController;
 
@@ -45,6 +47,7 @@ struct CliArgs {
     forced_type: ForcedMediaType,
     target_display_index: Option<u32>,
     restore_silent: bool,
+    shutdown_running: bool,
     show_help: bool,
 }
 
@@ -78,6 +81,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
     let mut forced_type = ForcedMediaType::Auto;
     let mut target_display_index: Option<u32> = None;
     let mut restore_silent = false;
+    let mut shutdown_running = false;
     let mut show_help = false;
 
     let mut args = std::env::args().skip(1);
@@ -85,6 +89,7 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         match arg.as_str() {
             "-h" | "--help" => show_help = true,
             "--restore" => restore_silent = true,
+            "--shutdown" => shutdown_running = true,
             "--fill" => scale_mode = ScaleMode::Fill,
             "--fit" => scale_mode = ScaleMode::Fit,
             "--stretch" => scale_mode = ScaleMode::Stretch,
@@ -131,21 +136,38 @@ fn parse_cli_args() -> Result<CliArgs, String> {
         forced_type,
         target_display_index,
         restore_silent,
+        shutdown_running,
         show_help,
     })
 }
 
 fn usage_text() -> &'static str {
-    "DozeWall 轻量级壁纸守护程序 (v0.4.0 - 双进程低占用 / 本地管道控制 / 零拷贝视频)\n\n\
+    "DozeWall 轻量级壁纸守护程序 (双进程低占用 / 本地管道控制 / 零拷贝视频)\n\n\
 用法:\n\
-  1) 直接双击 dozewall-ui.exe 打开管理中心（关闭窗口后管理进程自动退出，平时占用 0 MB）；\n\
-  2) 或直接把图片/MP4 拖到 dozewalld.exe 上，或在命令行执行：\n\
-     dozewalld [<图片或视频路径>] [--restore] [--fill|--fit|--stretch] [--volume 0~100] [--display 编号]\n\n\
+  1) 直接双击 dozewall-ui 打开管理中心（关闭窗口后管理进程自动退出，平时占用 0 MB）；\n\
+  2) 或直接把图片/MP4 拖到 dozewalld 上，或在命令行执行：\n\
+     dozewalld [<图片或视频路径>] [--restore] [--shutdown] [--fill|--fit|--stretch] [--volume 0~100] [--display 编号]\n\n\
 常用选项:\n\
   --restore              静默恢复上次保存的各屏壁纸并驻留系统托盘（供开机自启使用）\n\
+  --shutdown             优雅通知运行中的后台守护恢复原桌面与桌面图标并安全退出\n\
   --fill / --fit / --stretch   壁纸填充模式（默认铺满裁剪）\n\
   --volume <0~100>       视频音量百分比（默认 0 静音，启用极简 D3D11 零拷贝引擎）\n\
   --display <编号>       仅应用到指定屏幕编号（默认铺满全部在线屏幕）"
+}
+
+fn shutdown_running_daemon() -> ExitCode {
+    if matches!(
+        send_ipc_command(&UiToDaemonCommand::ShutdownDaemon, Duration::from_secs(2)),
+        Ok(DaemonResponse::Ack)
+    ) {
+        for _ in 0..15 {
+            std::thread::sleep(Duration::from_millis(100));
+            if send_ipc_command(&UiToDaemonCommand::Ping, Duration::from_millis(250)).is_err() {
+                break;
+            }
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn persist_daemon_state(
@@ -171,11 +193,64 @@ fn persist_daemon_state(
     }
 }
 
+fn persist_desktop_icon_prefs(prefs: DesktopIconPreferences) {
+    let mut cfg = AppConfig::load_default_or_fallback();
+    cfg.desktop_icons = prefs;
+    if let Err(err) = cfg.save_default() {
+        eprintln!("警告: 持久化桌面图标偏好失败: {err}");
+    }
+}
+
+fn toggle_desktop_icons(
+    source_label: &str,
+    prefs: &mut DesktopIconPreferences,
+    hidden_by_dozewall: &mut bool,
+    recent_events: &mut VecDeque<DaemonEventEntry>,
+) {
+    let currently_hidden = is_desktop_icons_hidden().unwrap_or(prefs.hide_desktop_icons);
+    let next_hidden = !currently_hidden;
+    match set_desktop_icons_hidden(next_hidden) {
+        Ok(changed) => {
+            if next_hidden {
+                if changed {
+                    *hidden_by_dozewall = true;
+                }
+            } else {
+                *hidden_by_dozewall = false;
+            }
+            prefs.hide_desktop_icons = next_hidden;
+            persist_desktop_icon_prefs(*prefs);
+            push_event(
+                recent_events,
+                "blue",
+                format!(
+                    "已通过{source_label}{}",
+                    if next_hidden {
+                        "隐藏桌面图标"
+                    } else {
+                        "恢复显示桌面图标"
+                    }
+                ),
+                "",
+            );
+        }
+        Err(err) => {
+            push_event(
+                recent_events,
+                "red",
+                format!("通过{source_label}切换桌面图标失败: {err}"),
+                "",
+            );
+        }
+    }
+}
+
 fn build_tray_state<H, P>(
     coord: &WallpaperCoordinator<H, PlatformRenderer, P>,
     last_tray_tip: &str,
     ui_theme: ThemeMode,
     ui_accent: AccentColor,
+    fallback_icons_hidden: bool,
 ) -> DaemonTrayState
 where
     H: DesktopLayerHost,
@@ -201,11 +276,13 @@ where
         is_manual_paused: coord.is_manual_paused(),
         pause_on_occluded: policy.pause_when_occluded,
         release_on_game: policy.release_vram_on_fullscreen_game,
+        desktop_icons_hidden: is_desktop_icons_hidden().unwrap_or(fallback_icons_hidden),
         theme: ui_theme,
         accent: ui_accent,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_state_transitions<H, P>(
     coord: &mut WallpaperCoordinator<H, PlatformRenderer, P>,
     tray_opt: &mut Option<PlatformTray>,
@@ -214,6 +291,7 @@ fn sync_state_transitions<H, P>(
     last_tray_tip: &mut String,
     ui_theme: ThemeMode,
     ui_accent: AccentColor,
+    desktop_icons_hidden_pref: bool,
 ) where
     H: DesktopLayerHost,
     P: EnvironmentProbe,
@@ -268,7 +346,13 @@ fn sync_state_transitions<H, P>(
             *last_tray_tip = new_tip;
         }
         if let Some(t) = tray_opt.as_ref() {
-            let menu_state = build_tray_state(coord, last_tray_tip, ui_theme, ui_accent);
+            let menu_state = build_tray_state(
+                coord,
+                last_tray_tip,
+                ui_theme,
+                ui_accent,
+                desktop_icons_hidden_pref,
+            );
             t.sync_state(&menu_state);
         }
     }
@@ -360,6 +444,8 @@ fn execute_tray_action<H, P>(
     tray_status_note: &str,
     ui_theme: ThemeMode,
     ui_accent: AccentColor,
+    desktop_icon_prefs: &mut DesktopIconPreferences,
+    hidden_by_dozewall: &mut bool,
 ) where
     H: DesktopLayerHost,
     P: EnvironmentProbe,
@@ -389,6 +475,7 @@ fn execute_tray_action<H, P>(
                 last_tray_tip,
                 ui_theme,
                 ui_accent,
+                desktop_icon_prefs.hide_desktop_icons,
             );
         }
         DaemonTrayAction::ShowDiagnostics => {
@@ -415,6 +502,7 @@ fn execute_tray_action<H, P>(
                 last_tray_tip,
                 ui_theme,
                 ui_accent,
+                desktop_icon_prefs.hide_desktop_icons,
             );
         }
         DaemonTrayAction::ToggleGameSuspend => {
@@ -431,6 +519,25 @@ fn execute_tray_action<H, P>(
                 last_tray_tip,
                 ui_theme,
                 ui_accent,
+                desktop_icon_prefs.hide_desktop_icons,
+            );
+        }
+        DaemonTrayAction::ToggleDesktopIcons => {
+            toggle_desktop_icons(
+                "托盘菜单",
+                desktop_icon_prefs,
+                hidden_by_dozewall,
+                recent_events,
+            );
+            sync_state_transitions(
+                coordinator,
+                tray,
+                recent_events,
+                last_states,
+                last_tray_tip,
+                ui_theme,
+                ui_accent,
+                desktop_icon_prefs.hide_desktop_icons,
             );
         }
         DaemonTrayAction::ReattachDesktop => {
@@ -444,9 +551,11 @@ fn execute_tray_action<H, P>(
                 last_tray_tip,
                 ui_theme,
                 ui_accent,
+                desktop_icon_prefs.hide_desktop_icons,
             );
         }
         DaemonTrayAction::Quit => {
+            close_sibling_ui_windows();
             request_quit();
         }
     }
@@ -473,6 +582,10 @@ fn main() -> ExitCode {
     if cli.show_help {
         println!("{}", usage_text());
         return ExitCode::SUCCESS;
+    }
+
+    if cli.shutdown_running {
+        return shutdown_running_daemon();
     }
 
     // 单实例检查：若后台守护已运行，直接转发指令或唤起管理窗口，绝不重复驻留
@@ -613,8 +726,52 @@ fn main() -> ExitCode {
 
     let mut ui_theme = initial_config.ui.theme;
     let mut ui_accent = initial_config.ui.accent;
+    let mut desktop_icon_prefs = initial_config.desktop_icons;
+    let mut hidden_by_dozewall = false;
 
-    let initial_tray_state = build_tray_state(&coordinator, "", ui_theme, ui_accent);
+    // 启动时按 Windows 本机偏好应用桌面图标显隐与按需双击检测（macOS 下为无副作用空操作）
+    if desktop_icon_prefs.hide_desktop_icons {
+        match set_desktop_icons_hidden(true) {
+            Ok(changed) => {
+                if changed {
+                    hidden_by_dozewall = true;
+                    push_event(&mut recent_events, "blue", "已按本机偏好隐藏桌面图标", "");
+                }
+            }
+            Err(err) => {
+                push_event(
+                    &mut recent_events,
+                    "amber",
+                    format!("启动时隐藏桌面图标未生效: {err}"),
+                    "",
+                );
+            }
+        }
+    }
+    if desktop_icon_prefs.double_click_toggle {
+        match set_double_click_toggle_enabled(true) {
+            Ok(()) => push_event(
+                &mut recent_events,
+                "blue",
+                "已启用双击桌面空白处切换图标（仅桌面激活时监听）",
+                "非桌面 0%",
+            ),
+            Err(err) => push_event(
+                &mut recent_events,
+                "amber",
+                format!("启用双击桌面切换失败: {err}"),
+                "",
+            ),
+        }
+    }
+
+    let initial_tray_state = build_tray_state(
+        &coordinator,
+        "",
+        ui_theme,
+        ui_accent,
+        desktop_icon_prefs.hide_desktop_icons,
+    );
     let (mut tray, mut tray_status_note) = if initial_config.ui.show_tray_icon {
         match PlatformTray::new("DozeWall - 正在运行", &initial_tray_state) {
             Ok(t) => (Some(t), tray_mounted_note().to_string()),
@@ -643,6 +800,7 @@ fn main() -> ExitCode {
         &mut last_tray_tip,
         ui_theme,
         ui_accent,
+        desktop_icon_prefs.hide_desktop_icons,
     );
 
     let loop_res = run_event_loop(|event| match event {
@@ -650,6 +808,12 @@ fn main() -> ExitCode {
             push_event(&mut recent_events, "amber", "检测到桌面环境重启，正在恢复壁纸层与托盘", "");
             if let Err(err) = coordinator.on_shell_restarted() {
                 push_event(&mut recent_events, "red", format!("桌面恢复部分失败: {err}"), "");
+            }
+            if desktop_icon_prefs.hide_desktop_icons && hidden_by_dozewall {
+                let _ = set_desktop_icons_hidden(true);
+            }
+            if desktop_icon_prefs.double_click_toggle {
+                sync_double_click_foreground_state();
             }
             if let Some(t) = tray.as_mut() {
                 let tip = if last_tray_tip.is_empty() {
@@ -667,6 +831,7 @@ fn main() -> ExitCode {
                 &mut last_tray_tip,
                 ui_theme,
                 ui_accent,
+                desktop_icon_prefs.hide_desktop_icons,
             );
         }
         DaemonEvent::DisplayLayoutChanged => {
@@ -682,6 +847,7 @@ fn main() -> ExitCode {
                 &mut last_tray_tip,
                 ui_theme,
                 ui_accent,
+                desktop_icon_prefs.hide_desktop_icons,
             );
         }
         DaemonEvent::EnvironmentCheckTick => {
@@ -725,6 +891,7 @@ fn main() -> ExitCode {
                 &mut last_tray_tip,
                 ui_theme,
                 ui_accent,
+                desktop_icon_prefs.hide_desktop_icons,
             );
         }
         DaemonEvent::MediaEngineNotification => {
@@ -759,6 +926,7 @@ fn main() -> ExitCode {
                 &mut last_tray_tip,
                 ui_theme,
                 ui_accent,
+                desktop_icon_prefs.hide_desktop_icons,
             );
         }
         DaemonEvent::IpcCommandReceived => {
@@ -817,14 +985,82 @@ fn main() -> ExitCode {
                         }
                         req.respond(resp);
                     }
+                    UiToDaemonCommand::UpdateDesktopIconPreferences(new_prefs) => {
+                        let next_prefs = *new_prefs;
+                        let prev_prefs = desktop_icon_prefs;
+                        match set_desktop_icons_hidden(next_prefs.hide_desktop_icons) {
+                            Ok(changed) => {
+                                if next_prefs.hide_desktop_icons {
+                                    if changed {
+                                        hidden_by_dozewall = true;
+                                    }
+                                } else {
+                                    hidden_by_dozewall = false;
+                                }
+                            }
+                            Err(err) => {
+                                req.respond(DaemonResponse::Error {
+                                    reason: err.to_string(),
+                                });
+                                continue;
+                            }
+                        }
+
+                        if let Err(err) =
+                            set_double_click_toggle_enabled(next_prefs.double_click_toggle)
+                        {
+                            req.respond(DaemonResponse::Error {
+                                reason: err.to_string(),
+                            });
+                            continue;
+                        }
+
+                        desktop_icon_prefs = next_prefs;
+                        persist_desktop_icon_prefs(next_prefs);
+
+                        if prev_prefs.hide_desktop_icons != next_prefs.hide_desktop_icons {
+                            push_event(
+                                &mut recent_events,
+                                "blue",
+                                if next_prefs.hide_desktop_icons {
+                                    "已隐藏 Windows 桌面图标"
+                                } else {
+                                    "已恢复显示 Windows 桌面图标"
+                                },
+                                "",
+                            );
+                        }
+                        if prev_prefs.double_click_toggle != next_prefs.double_click_toggle {
+                            push_event(
+                                &mut recent_events,
+                                "blue",
+                                if next_prefs.double_click_toggle {
+                                    "已开启双击桌面空白处切换图标"
+                                } else {
+                                    "已关闭双击桌面空白处切换图标"
+                                },
+                                if next_prefs.double_click_toggle {
+                                    "非桌面 0%"
+                                } else {
+                                    "监听已卸载"
+                                },
+                            );
+                        }
+                        req.respond(DaemonResponse::Ack);
+                    }
                     UiToDaemonCommand::ReloadExtensions => {
                         let cfg = AppConfig::load_default_or_fallback();
                         ui_theme = cfg.ui.theme;
                         ui_accent = cfg.ui.accent;
                         playlist_ctrl.reload(&cfg);
                         if cfg.ui.show_tray_icon && tray.is_none() {
-                            let cur_state =
-                                build_tray_state(&coordinator, &last_tray_tip, ui_theme, ui_accent);
+                            let cur_state = build_tray_state(
+                                &coordinator,
+                                &last_tray_tip,
+                                ui_theme,
+                                ui_accent,
+                                desktop_icon_prefs.hide_desktop_icons,
+                            );
                             match PlatformTray::new("DozeWall - 运行中", &cur_state) {
                                 Ok(t) => {
                                     tray_status_note = tray_mounted_note().to_string();
@@ -865,6 +1101,7 @@ fn main() -> ExitCode {
                 &mut last_tray_tip,
                 ui_theme,
                 ui_accent,
+                desktop_icon_prefs.hide_desktop_icons,
             );
         }
         DaemonEvent::DiagnosticsTimer => {
@@ -882,7 +1119,13 @@ fn main() -> ExitCode {
             open_manager_ui(&mut recent_events);
         }
         DaemonEvent::TrayContextMenuRequested => {
-            let menu_state = build_tray_state(&coordinator, &last_tray_tip, ui_theme, ui_accent);
+            let menu_state = build_tray_state(
+                &coordinator,
+                &last_tray_tip,
+                ui_theme,
+                ui_accent,
+                desktop_icon_prefs.hide_desktop_icons,
+            );
             if let Some(action) = tray.as_ref().and_then(|t| t.show_context_menu(&menu_state)) {
                 execute_tray_action(
                     action,
@@ -895,8 +1138,28 @@ fn main() -> ExitCode {
                     &tray_status_note,
                     ui_theme,
                     ui_accent,
+                    &mut desktop_icon_prefs,
+                    &mut hidden_by_dozewall,
                 );
             }
+        }
+        DaemonEvent::DesktopBlankDoubleClicked => {
+            toggle_desktop_icons(
+                "双击桌面空白处",
+                &mut desktop_icon_prefs,
+                &mut hidden_by_dozewall,
+                &mut recent_events,
+            );
+            sync_state_transitions(
+                &mut coordinator,
+                &mut tray,
+                &mut recent_events,
+                &mut last_states,
+                &mut last_tray_tip,
+                ui_theme,
+                ui_accent,
+                desktop_icon_prefs.hide_desktop_icons,
+            );
         }
         DaemonEvent::TrayAction(action) => {
             execute_tray_action(
@@ -910,10 +1173,16 @@ fn main() -> ExitCode {
                 &tray_status_note,
                 ui_theme,
                 ui_accent,
+                &mut desktop_icon_prefs,
+                &mut hidden_by_dozewall,
             );
         }
     });
 
+    shutdown_double_click_listener();
+    if desktop_icon_prefs.restore_on_exit && hidden_by_dozewall {
+        let _ = set_desktop_icons_hidden(false);
+    }
     drop(ipc_server);
     drop(tray);
     let _ = coordinator.handle_command(UiToDaemonCommand::ShutdownDaemon);

@@ -293,7 +293,8 @@ where
                     reason: err.to_string(),
                 },
             },
-            UiToDaemonCommand::ReloadExtensions => DaemonResponse::Ack,
+            UiToDaemonCommand::ReloadExtensions
+            | UiToDaemonCommand::UpdateDesktopIconPreferences(_) => DaemonResponse::Ack,
             UiToDaemonCommand::ShutdownDaemon => match self.shutdown() {
                 Ok(()) => DaemonResponse::Ack,
                 Err(err) => DaemonResponse::Error {

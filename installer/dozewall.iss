@@ -84,7 +84,15 @@ end;
 procedure StopRunningDozeWall();
 var
   ResultCode: Integer;
+  DaemonExe: String;
 begin
+  { 先通过 --shutdown 通知后台优雅恢复原壁纸与隐藏的桌面图标，再兜底强杀残留进程 }
+  DaemonExe := ExpandConstant('{app}\dozewalld.exe');
+  if FileExists(DaemonExe) then
+  begin
+    Exec(DaemonExe, '--shutdown', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(200);
+  end;
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM dozewall-ui.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM dozewalld.exe /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Sleep(250);
@@ -129,4 +137,28 @@ begin
   StopRunningDozeWall();
   RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'DozeWall');
   Result := True;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+  DataDir: String;
+begin
+  if (CurUninstallStep = usPostUninstall) and (not UninstallSilent) then
+  begin
+    DataDir := ExpandConstant('{userappdata}\DozeWall');
+    if DirExists(DataDir) then
+    begin
+      if MsgBox(
+        '是否同时删除 DozeWall 的配置文件、缩略图缓存、已保存凭据与默认壁纸库？' + #13#10 +
+        '（数据目录：' + DataDir + '；您自定义的外部壁纸文件夹不会被删除）',
+        mbConfirmation,
+        MB_YESNO or MB_DEFBUTTON2
+      ) = IDYES then
+      begin
+        DelTree(DataDir, True, True, True);
+        Exec(ExpandConstant('{sys}\cmdkey.exe'), '/delete:DozeWall:WebDAV', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      end;
+    end;
+  end;
 end;

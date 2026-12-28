@@ -582,6 +582,33 @@
               </div>
             </div>
 
+            <div id="windows-desktop-icons-section">
+              <div class="group-heading"><span>Windows 桌面图标</span></div>
+              <div class="plate">
+                <div class="plate-row">
+                  <div class="row-text">
+                    <div class="row-title">隐藏桌面图标</div>
+                    <div class="row-desc">一键隐藏桌面快捷方式纯净欣赏壁纸，也可在右下角托盘菜单随时切换（仅本机生效，不同步到其他电脑）</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" id="hide-desktop-icons-toggle" /><span class="slider"></span></label>
+                </div>
+                <div class="plate-row">
+                  <div class="row-text">
+                    <div class="row-title">双击桌面空白处切换隐藏 / 显示</div>
+                    <div class="row-desc">仅在桌面处于最前时临时启用轻量异步监听；切入浏览器、办公软件或游戏后自动卸载，平时零额外占用</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" id="dblclick-desktop-icons-toggle" /><span class="slider"></span></label>
+                </div>
+                <div class="plate-row">
+                  <div class="row-text">
+                    <div class="row-title">退出后台守护时自动恢复桌面图标</div>
+                    <div class="row-desc">退出 DozeWall 时自动恢复由本软件隐藏的桌面图标，避免退出后找不到桌面文件</div>
+                  </div>
+                  <label class="switch"><input type="checkbox" checked id="restore-icons-on-exit-toggle" /><span class="slider"></span></label>
+                </div>
+              </div>
+            </div>
+
             <div class="group-heading"><span>存储与缓存</span></div>
             <div class="plate">
               <div class="plate-row">
@@ -678,8 +705,15 @@
                 </div>
                 <div style="display:flex;align-items:center;gap:10px;">
                   <button class="btn btn-soft" id="reopen-onboarding-btn" style="height:28px;padding:0 10px;font-size:12px;">新手引导</button>
-                  <span class="tabular" id="app-version" style="font-size:12.5px;color:var(--text-tertiary);">v0.5.0</span>
+                  <span class="tabular" id="app-version" style="font-size:12.5px;color:var(--text-tertiary);">v0.7.1</span>
                 </div>
+              </div>
+              <div class="plate-row">
+                <div class="row-text">
+                  <div class="row-title">卸载 DozeWall</div>
+                  <div class="row-desc" id="uninstall-row-desc">优雅恢复原桌面、移除开机自启与已保存凭据，并干净卸载软件</div>
+                </div>
+                <button class="btn btn-danger" id="open-uninstall-modal-btn" type="button">卸载软件</button>
               </div>
             </div>
           </section>
@@ -752,6 +786,32 @@
       <div class="onboarding-foot">
         <button class="btn btn-soft" id="ob-prev-btn" style="visibility:hidden;">上一步</button>
         <button class="btn btn-primary" id="ob-next-btn">下一步</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Uninstall Confirmation Modal -->
+  <div class="onboarding-backdrop" id="uninstall-backdrop" role="dialog" aria-modal="true" aria-label="卸载 DozeWall">
+    <div class="onboarding-modal">
+      <div class="onboarding-head">
+        <strong style="font-size:15px;">卸载 DozeWall</strong>
+        <button class="btn btn-ghost" id="uninstall-close-btn" style="height:28px;width:28px;padding:0;" aria-label="关闭">✕</button>
+      </div>
+      <div class="onboarding-body" style="gap:14px;">
+        <p class="ob-desc" id="uninstall-modal-desc" style="margin:0;">确定要卸载 DozeWall 吗？</p>
+        <div class="plate" id="uninstall-remove-data-row">
+          <div class="plate-row">
+            <div class="row-text">
+              <div class="row-title">同时删除本地配置、缓存与默认壁纸库</div>
+              <div class="row-desc tabular" id="uninstall-data-dir-desc">不会删除您自定义选择的外部壁纸文件夹</div>
+            </div>
+            <label class="switch"><input type="checkbox" id="uninstall-remove-data-toggle" /><span class="slider"></span></label>
+          </div>
+        </div>
+      </div>
+      <div class="onboarding-foot">
+        <button class="btn btn-soft" id="uninstall-cancel-btn" type="button">取消</button>
+        <button class="btn btn-danger" id="uninstall-confirm-btn" type="button">确认卸载</button>
       </div>
     </div>
   </div>

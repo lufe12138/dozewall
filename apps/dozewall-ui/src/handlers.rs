@@ -6,9 +6,10 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dozewall_core::config::{
-    AppConfig, DEFAULT_UPDATE_MANIFEST_URL, ExtensionPreferences, LocalWallpaperItem,
-    SyncPreferences, UiPreferences, UpdatePreferences, WallpaperSourceConfig, WallpaperSourceKind,
-    thumbnail_cache_dir, updates_download_dir, wallpapers_download_dir,
+    AppConfig, DEFAULT_UPDATE_MANIFEST_URL, DesktopIconPreferences, ExtensionPreferences,
+    LocalWallpaperItem, SyncPreferences, UiPreferences, UpdatePreferences, WallpaperSourceConfig,
+    WallpaperSourceKind, app_data_dir, thumbnail_cache_dir, updates_download_dir,
+    wallpapers_download_dir,
 };
 use dozewall_core::ipc::{DaemonDiagnostics, DaemonResponse, UiToDaemonCommand};
 use dozewall_core::model::{DisplayId, PowerPolicy, ScaleMode, WallpaperAsset, WallpaperKind};
@@ -36,6 +37,7 @@ use crate::platform::{
     save_secret, set_autostart_enabled,
 };
 use crate::rpc::{UiHostEvent, UiPushEvent, UiRpcRequest, UiRpcResponse};
+use crate::uninstall::{detect_uninstall_mode, perform_uninstall};
 
 /// 跨协议处理器与 RPC 工作线程共享的 UI 应用状态。
 pub struct UiAppState {
@@ -80,6 +82,8 @@ struct BootstrapPayload {
     version: &'static str,
     platform: &'static str,
     is_installed_mode: bool,
+    uninstall_mode: &'static str,
+    app_data_dir_display: String,
     default_manifest_url: &'static str,
     config: AppConfig,
     wallpapers_dir_display: String,
@@ -204,6 +208,8 @@ fn dispatch_action(
                     version: env!("CARGO_PKG_VERSION"),
                     platform: std::env::consts::OS,
                     is_installed_mode: detect_is_installed_mode(),
+                    uninstall_mode: detect_uninstall_mode(),
+                    app_data_dir_display: app_data_dir().display().to_string(),
                     default_manifest_url: DEFAULT_UPDATE_MANIFEST_URL,
                     config: cfg,
                     wallpapers_dir_display: wp_dir.display().to_string(),
@@ -262,6 +268,7 @@ fn dispatch_action(
         "remove_source" => handle_remove_source(state, req),
         "update_extensions" => handle_update_extensions(state, req),
         "update_ui_preferences" => handle_update_ui_preferences(state, req),
+        "update_desktop_icon_preferences" => handle_update_desktop_icon_preferences(state, req),
         "complete_onboarding" => handle_complete_onboarding(state, req),
         "update_update_preferences" => handle_update_update_preferences(state, req),
         "check_updates" => handle_check_updates(state, req),
@@ -288,6 +295,7 @@ fn dispatch_action(
         "test_webdav_connection" => handle_test_webdav_connection(state, req),
         "run_webdav_sync" => handle_run_webdav_sync(state, req, proxy),
         "set_autostart" => handle_set_autostart(state, req),
+        "uninstall_app" => handle_uninstall_app(req, proxy),
         "clear_cache" => match clear_thumbnail_cache() {
             Ok(freed) => UiRpcResponse::ok(
                 req.id,
@@ -761,6 +769,38 @@ fn handle_update_ui_preferences(state: &UiAppState, req: &UiRpcRequest) -> UiRpc
     UiRpcResponse::ok(req.id, json!({ "config": updated }))
 }
 
+fn handle_update_desktop_icon_preferences(
+    state: &UiAppState,
+    req: &UiRpcRequest,
+) -> UiRpcResponse {
+    let prefs: DesktopIconPreferences = match serde_json::from_value(req.payload.clone()) {
+        Ok(p) => p,
+        Err(e) => return UiRpcResponse::err(req.id, format!("桌面图标偏好参数错误: {e}")),
+    };
+
+    if let Ok(DaemonResponse::Error { reason }) =
+        send_command(&UiToDaemonCommand::UpdateDesktopIconPreferences(prefs))
+    {
+        return UiRpcResponse::err(req.id, reason);
+    }
+
+    let updated = match state.update_config(|c| {
+        c.desktop_icons = prefs;
+        Ok(())
+    }) {
+        Ok(c) => c,
+        Err(err) => return UiRpcResponse::err(req.id, err),
+    };
+
+    UiRpcResponse::ok(
+        req.id,
+        json!({
+            "config": updated,
+            "diagnostics": query_live_diagnostics(),
+        }),
+    )
+}
+
 #[derive(Deserialize)]
 struct SetAutostartPayload {
     enabled: bool,
@@ -794,6 +834,26 @@ fn handle_set_autostart(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResponse
         Err(err) => return UiRpcResponse::err(req.id, err),
     };
     UiRpcResponse::ok(req.id, json!({ "config": updated }))
+}
+
+#[derive(Deserialize)]
+struct UninstallAppPayload {
+    #[serde(default)]
+    remove_user_data: bool,
+}
+
+fn handle_uninstall_app(
+    req: &UiRpcRequest,
+    proxy: &EventLoopProxy<UiHostEvent>,
+) -> UiRpcResponse {
+    let payload: UninstallAppPayload =
+        serde_json::from_value(req.payload.clone()).unwrap_or(UninstallAppPayload {
+            remove_user_data: false,
+        });
+    match perform_uninstall(payload.remove_user_data, proxy) {
+        Ok(data) => UiRpcResponse::ok(req.id, data),
+        Err(err) => UiRpcResponse::err(req.id, err),
+    }
 }
 
 fn handle_complete_onboarding(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResponse {

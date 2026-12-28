@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::config::DesktopIconPreferences;
 use crate::model::{
     DisplayId, DisplayInfo, OperationError, PowerPolicy, RenderState, ResourceState, WallpaperAsset,
 };
@@ -37,6 +38,8 @@ pub enum UiToDaemonCommand {
     ReattachDesktop,
     /// 通知后台重新读取扩展配置（例如启用/停用定时轮播或修改切换周期）。
     ReloadExtensions,
+    /// 更新 Windows 本机桌面图标隐藏、双击空白处切换与退出自动恢复偏好（实时生效并持久化）。
+    UpdateDesktopIconPreferences(DesktopIconPreferences),
     /// 请求常驻后台安全退出并清理所有桌面挂载窗口。
     ShutdownDaemon,
 }
@@ -99,6 +102,9 @@ pub struct DaemonDiagnostics {
     pub daemon_working_set_bytes: u64,
     pub daemon_private_commit_bytes: u64,
     pub manual_paused: bool,
+    /// Windows 本机桌面图标当前真实隐藏状态（`None` 表示当前平台不支持或桌面尚未就绪）。
+    #[serde(default)]
+    pub desktop_icons_hidden: Option<bool>,
     pub policy: PowerPolicy,
     pub displays: Vec<DisplayStatusSnapshot>,
     pub video_metrics: Vec<DisplayVideoMetrics>,

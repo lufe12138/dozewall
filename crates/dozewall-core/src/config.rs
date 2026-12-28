@@ -241,6 +241,30 @@ impl Default for SyncPreferences {
     }
 }
 
+/// Windows 本机桌面图标显隐偏好（仅本机生效，不参与跨设备 WebDAV 同步）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopIconPreferences {
+    /// 是否保持隐藏 Windows 桌面图标（默认关闭）。
+    #[serde(default)]
+    pub hide_desktop_icons: bool,
+    /// 是否启用「双击桌面空白处一键切换隐藏/显示桌面图标」（默认关闭，零额外监听开销）。
+    #[serde(default)]
+    pub double_click_toggle: bool,
+    /// 退出 DozeWall 后台守护时，若图标由 DozeWall 隐藏，则自动恢复显示（默认开启）。
+    #[serde(default = "default_true")]
+    pub restore_on_exit: bool,
+}
+
+impl Default for DesktopIconPreferences {
+    fn default() -> Self {
+        Self {
+            hide_desktop_icons: false,
+            double_click_toggle: false,
+            restore_on_exit: true,
+        }
+    }
+}
+
 /// DozeWall 持久化主配置（由 `dozewalld` 与 `dozewall-ui` 共享读写）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -255,7 +279,10 @@ pub struct AppConfig {
     /// 外观主题与托盘偏好。
     #[serde(default)]
     pub ui: UiPreferences,
-    /// 登录系统时是否静默自启后台守护。
+    /// Windows 本机桌面图标显隐与双击切换偏好（不参与跨设备同步）。
+    #[serde(default)]
+    pub desktop_icons: DesktopIconPreferences,
+    /// 登录系统时是否静默自启后台。
     #[serde(default)]
     pub autostart_enabled: bool,
     /// 用户是否已完成（或跳过）首次启动轻引导。
@@ -288,6 +315,7 @@ impl Default for AppConfig {
             displays: BTreeMap::new(),
             power_policy: PowerPolicy::default(),
             ui: UiPreferences::default(),
+            desktop_icons: DesktopIconPreferences::default(),
             autostart_enabled: false,
             onboarding_completed: false,
             updates: UpdatePreferences::default(),
@@ -530,6 +558,11 @@ mod tests {
         cfg.custom_wallpapers_dir = Some(PathBuf::from("D:/MyWallpapers"));
         cfg.sync.endpoint_url = "https://dav.jianguoyun.com/dav/DozeWall/".to_string();
         cfg.sync.username = "user@example.com".to_string();
+        cfg.desktop_icons = DesktopIconPreferences {
+            hide_desktop_icons: true,
+            double_click_toggle: true,
+            restore_on_exit: false,
+        };
 
         cfg.save_to_path(&path).expect("save config");
         let raw_json = fs::read_to_string(&path).expect("read json");
@@ -568,6 +601,9 @@ mod tests {
         let migrated = AppConfig::load_from_path(&path).expect("load v1");
         assert_eq!(migrated.schema_version, CONFIG_SCHEMA_VERSION);
         assert!(migrated.ui.show_tray_icon);
+        assert!(!migrated.desktop_icons.hide_desktop_icons);
+        assert!(!migrated.desktop_icons.double_click_toggle);
+        assert!(migrated.desktop_icons.restore_on_exit);
         assert!(migrated.sync.auto_sync_on_open);
         assert!(migrated.sync.auto_push_on_change);
 

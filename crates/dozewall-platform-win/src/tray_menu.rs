@@ -27,6 +27,7 @@ pub struct TrayMenuState {
     pub is_manual_paused: bool,
     pub pause_on_occluded: bool,
     pub release_on_game: bool,
+    pub desktop_icons_hidden: bool,
     pub theme: ThemeMode,
     pub accent: AccentColor,
 }
@@ -199,7 +200,7 @@ fn build_menu_layout(state: &TrayMenuState, dpi: u32) -> (i32, i32, Vec<MenuRowL
         MenuIcon::Pause
     };
 
-    let defs: [(MenuRowKind, i32); 10] = [
+    let defs: [(MenuRowKind, i32); 11] = [
         (
             MenuRowKind::PrimaryAction {
                 action: TrayMenuAction::OpenManager,
@@ -237,6 +238,14 @@ fn build_menu_layout(state: &TrayMenuState, dpi: u32) -> (i32, i32, Vec<MenuRowL
             35,
         ),
         (MenuRowKind::Divider, 11),
+        (
+            MenuRowKind::Toggle {
+                action: TrayMenuAction::ToggleDesktopIcons,
+                label: "隐藏桌面图标",
+                checked: state.desktop_icons_hidden,
+            },
+            35,
+        ),
         (
             MenuRowKind::Toggle {
                 action: TrayMenuAction::ToggleOcclusionPause,
@@ -1416,6 +1425,7 @@ mod tests {
             is_manual_paused: false,
             pause_on_occluded: true,
             release_on_game: true,
+            desktop_icons_hidden: false,
             theme: ThemeMode::Light,
             accent: AccentColor::Blue,
         }

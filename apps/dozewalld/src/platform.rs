@@ -30,6 +30,8 @@ pub enum DaemonTrayAction {
     ShowDiagnostics,
     ToggleOcclusionPause,
     ToggleGameSuspend,
+    #[allow(dead_code)]
+    ToggleDesktopIcons,
     ReattachDesktop,
     Quit,
 }
@@ -43,6 +45,8 @@ pub struct DaemonTrayState {
     pub is_manual_paused: bool,
     pub pause_on_occluded: bool,
     pub release_on_game: bool,
+    #[allow(dead_code)]
+    pub desktop_icons_hidden: bool,
     #[allow(dead_code)]
     pub theme: ThemeMode,
     #[allow(dead_code)]
@@ -61,6 +65,7 @@ pub enum DaemonEvent {
     DiagnosticsTimer,
     TrayDoubleClicked,
     TrayContextMenuRequested,
+    DesktopBlankDoubleClicked,
     TrayAction(DaemonTrayAction),
 }
 
@@ -74,8 +79,9 @@ mod imp {
     use dozewall_platform_mac::media_renderer::MacMediaRenderer;
     use dozewall_platform_mac::runtime::{MacDesktopEvent, MacProcessGuard};
     pub use dozewall_platform_mac::runtime::{
-        SingleInstanceGuard, local_time_hms, query_process_memory_snapshot, request_quit,
-        schedule_diagnostics_snapshot_ms, spawn_sibling_executable, try_attach_parent_console,
+        SingleInstanceGuard, close_sibling_ui_windows, local_time_hms,
+        query_process_memory_snapshot, request_quit, schedule_diagnostics_snapshot_ms,
+        spawn_sibling_executable, try_attach_parent_console,
     };
     use dozewall_platform_mac::tray::{MacSystemTray, MacTrayState, TrayMenuAction};
     pub use dozewall_platform_mac::tray::{show_error_dialog, show_info_dialog};
@@ -119,6 +125,22 @@ mod imp {
     pub fn tray_mounted_note() -> &'static str {
         "已挂载到顶部状态栏，点击菜单栏图标可快捷控制、暂停或打开管理中心"
     }
+
+    pub fn is_desktop_icons_hidden() -> Option<bool> {
+        None
+    }
+
+    pub fn set_desktop_icons_hidden(_hidden: bool) -> Result<bool, PlatformError> {
+        Ok(false)
+    }
+
+    pub fn set_double_click_toggle_enabled(_enabled: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    pub fn sync_double_click_foreground_state() {}
+
+    pub fn shutdown_double_click_listener() {}
 
     fn to_mac_tray_state(s: &DaemonTrayState) -> MacTrayState {
         MacTrayState {
@@ -197,12 +219,17 @@ mod imp {
     use dozewall_platform_win::create_windows_backend;
     use dozewall_platform_win::desktop_host::{WinDesktopInjectionMode, WinDesktopLayerHost};
     use dozewall_platform_win::environment_probe::WinEnvironmentProbe;
+    pub use dozewall_platform_win::desktop_icons::{
+        is_desktop_icons_hidden, set_desktop_icons_hidden, set_double_click_toggle_enabled,
+        shutdown_double_click_listener, sync_double_click_foreground_state,
+    };
     pub use dozewall_platform_win::ipc_pipe::{LocalIpcServer, send_ipc_command};
     use dozewall_platform_win::media_renderer::WinMediaRenderer;
     use dozewall_platform_win::runtime::{WinDesktopEvent, WinProcessGuard};
     pub use dozewall_platform_win::runtime::{
-        SingleInstanceGuard, local_time_hms, query_process_memory_snapshot, request_quit,
-        schedule_diagnostics_snapshot_ms, spawn_sibling_executable, try_attach_parent_console,
+        SingleInstanceGuard, close_sibling_ui_windows, local_time_hms,
+        query_process_memory_snapshot, request_quit, schedule_diagnostics_snapshot_ms,
+        spawn_sibling_executable, try_attach_parent_console,
     };
     use dozewall_platform_win::tray::{TrayMenuAction, WinSystemTray};
     pub use dozewall_platform_win::tray::{show_error_dialog, show_info_dialog};
@@ -303,6 +330,7 @@ mod imp {
                 is_manual_paused: state.is_manual_paused,
                 pause_on_occluded: state.pause_on_occluded,
                 release_on_game: state.release_on_game,
+                desktop_icons_hidden: state.desktop_icons_hidden,
                 theme: state.theme,
                 accent: state.accent,
             };
@@ -312,6 +340,7 @@ mod imp {
                 TrayMenuAction::ShowDiagnostics => DaemonTrayAction::ShowDiagnostics,
                 TrayMenuAction::ToggleOcclusionPause => DaemonTrayAction::ToggleOcclusionPause,
                 TrayMenuAction::ToggleGameSuspend => DaemonTrayAction::ToggleGameSuspend,
+                TrayMenuAction::ToggleDesktopIcons => DaemonTrayAction::ToggleDesktopIcons,
                 TrayMenuAction::ReattachDesktop => DaemonTrayAction::ReattachDesktop,
                 TrayMenuAction::Quit => DaemonTrayAction::Quit,
             })
@@ -332,6 +361,9 @@ mod imp {
                 WinDesktopEvent::DiagnosticsTimer => DaemonEvent::DiagnosticsTimer,
                 WinDesktopEvent::TrayDoubleClicked => DaemonEvent::TrayDoubleClicked,
                 WinDesktopEvent::TrayContextMenuRequested => DaemonEvent::TrayContextMenuRequested,
+                WinDesktopEvent::DesktopBlankDoubleClicked => {
+                    DaemonEvent::DesktopBlankDoubleClicked
+                }
             };
             handler(mapped);
         })

@@ -98,7 +98,8 @@ mod mac_impl {
     use super::{MacTrayState, TrayMenuAction};
     use crate::runtime::{MacDesktopEvent, post_mac_event};
 
-    const LOGO_PNG: &[u8] = include_bytes!("../../../apps/dozewall-ui/assets/logo_1a.png");
+    /// 72×72（@4x Retina）单色模板菜单栏图标：启用 `setTemplate(true)` 后由 macOS 自动在深色/液态玻璃菜单栏染成纯白、浅色菜单栏染成深黑。
+    const MENUBAR_TEMPLATE_PNG: &[u8] = include_bytes!("../assets/menubar_template.png");
 
     define_class!(
         #[unsafe(super(NSObject))]
@@ -168,9 +169,10 @@ mod mac_impl {
             let status_item = bar.statusItemWithLength(NSVariableStatusItemLength);
 
             if let Some(button) = status_item.button(mtm) {
-                let data = NSData::with_bytes(LOGO_PNG);
+                let data = NSData::with_bytes(MENUBAR_TEMPLATE_PNG);
                 if let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) {
                     img.setSize(NSSize::new(18.0, 18.0));
+                    img.setTemplate(true);
                     button.setImage(Some(&img));
                 } else {
                     button.setTitle(&NSString::from_str("DW"));

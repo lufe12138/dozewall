@@ -44,6 +44,7 @@ pub enum TrayMenuAction {
     ShowDiagnostics,
     ToggleOcclusionPause,
     ToggleGameSuspend,
+    ToggleDesktopIcons,
     ReattachDesktop,
     Quit,
 }

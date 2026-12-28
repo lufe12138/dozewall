@@ -9,7 +9,9 @@ pub use dozewall_platform_mac::credentials::{
 #[cfg(target_os = "macos")]
 pub use dozewall_platform_mac::ipc_sock::send_ipc_command;
 #[cfg(target_os = "macos")]
-pub use dozewall_platform_mac::runtime::{install_ui_standard_menu, spawn_sibling_executable};
+pub use dozewall_platform_mac::runtime::{
+    install_ui_standard_menu, move_path_to_trash, spawn_sibling_executable,
+};
 
 #[cfg(not(target_os = "macos"))]
 pub use dozewall_platform_win::autostart::{is_autostart_enabled, set_autostart_enabled};
@@ -24,3 +26,11 @@ pub use dozewall_platform_win::runtime::spawn_sibling_executable;
 
 #[cfg(not(target_os = "macos"))]
 pub fn install_ui_standard_menu() {}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+pub fn move_path_to_trash(_path: &std::path::Path) -> Result<(), dozewall_core::traits::PlatformError> {
+    Err(dozewall_core::traits::PlatformError::new(
+        "移入废纸篓接口仅在 macOS 上可用",
+    ))
+}

@@ -57,9 +57,12 @@
   // ==================== Live Application State ====================
   const state = {
     activeView: "library",
-    version: "0.7.0",
+    version: "0.7.1",
     platform: "windows",
     isInstalledMode: false,
+    uninstallMode: "portable",
+    appDataDirDisplay: "",
+    uninstalling: false,
     defaultManifestUrl: "",
     daemonOnline: false,
     diagnostics: null,
@@ -239,7 +242,7 @@
     if (viewId === "discover" && !state.discoverLoadedOnce) {
       loadDiscoverCatalog();
     }
-    if (viewId === "power" || viewId === "displays") {
+    if (viewId === "power" || viewId === "displays" || (viewId === "general" && state.platform !== "macos")) {
       refreshDaemonState();
     }
   }
@@ -983,6 +986,21 @@
             : "右键托盘可快速暂停、查看资源占用、打开本界面或退出恢复原桌面";
       }
     }
+    const winIconsSection = $("#windows-desktop-icons-section");
+    if (winIconsSection) {
+      const showWinIcons = state.platform !== "macos";
+      winIconsSection.style.display = showWinIcons ? "block" : "none";
+      if (showWinIcons) {
+        const iconPrefs = state.config.desktop_icons || {};
+        const liveHidden =
+          typeof state.diagnostics?.desktop_icons_hidden === "boolean"
+            ? state.diagnostics.desktop_icons_hidden
+            : Boolean(iconPrefs.hide_desktop_icons);
+        $("#hide-desktop-icons-toggle").checked = liveHidden;
+        $("#dblclick-desktop-icons-toggle").checked = Boolean(iconPrefs.double_click_toggle);
+        $("#restore-icons-on-exit-toggle").checked = iconPrefs.restore_on_exit !== false;
+      }
+    }
     $("#wallpapers-dir-desc").textContent = `${state.wallpapersDirDisplay} · 已用 ${formatMb(state.wallpapersBytes)}`;
     $("#wp-dir-mode-pill").textContent = state.isCustomWallpapersDir ? "已自定义" : "默认位置";
     $("#wp-dir-mode-pill").className = `inline-pill${state.isCustomWallpapersDir ? " ok" : ""}`;
@@ -1002,6 +1020,19 @@
     }
     $("#jump-open-sync-btn").textContent = syncConfigured ? "同步设置" : "配置同步";
     $("#cache-desc").textContent = `${state.cacheDirDisplay} · 已用 ${formatMb(state.cacheBytes)}`;
+    const uninstallDesc = $("#uninstall-row-desc");
+    if (uninstallDesc) {
+      if (state.uninstallMode === "macos_app_bundle") {
+        uninstallDesc.textContent =
+          "优雅恢复原桌面、移除开机自启项与钥匙串凭据，并将 DozeWall.app 移入废纸篓";
+      } else if (state.uninstallMode === "windows_installer") {
+        uninstallDesc.textContent =
+          "拉起 Windows 标准卸载向导，自动恢复原桌面与桌面图标并可选择清理缓存数据";
+      } else {
+        uninstallDesc.textContent =
+          "停止后台守护、移除开机自启与凭据并打开程序所在目录，方便直接删除便携文件夹";
+      }
+    }
     applyThemeVisual(state.config.ui?.theme, state.config.ui?.accent);
     renderUpdateSection();
     renderSyncView();
@@ -1740,6 +1771,58 @@
     );
   });
 
+  async function saveDesktopIconPrefs(patch, toastLabel) {
+    if (!state.config) return;
+    const base = state.config.desktop_icons || {
+      hide_desktop_icons: false,
+      double_click_toggle: false,
+      restore_on_exit: true,
+    };
+    const currentHidden =
+      typeof state.diagnostics?.desktop_icons_hidden === "boolean"
+        ? state.diagnostics.desktop_icons_hidden
+        : Boolean(base.hide_desktop_icons);
+    const nextPrefs = {
+      hide_desktop_icons: currentHidden,
+      double_click_toggle: Boolean(base.double_click_toggle),
+      restore_on_exit: base.restore_on_exit !== false,
+      ...patch,
+    };
+    try {
+      const res = await invoke("update_desktop_icon_preferences", nextPrefs);
+      if (res?.config) state.config = res.config;
+      if (res?.diagnostics) state.diagnostics = res.diagnostics;
+      renderGeneralView();
+      if (toastLabel) showToast(toastLabel);
+    } catch (err) {
+      renderGeneralView();
+      showToast(`更新桌面图标设置失败：${err.message}`);
+    }
+  }
+
+  $("#hide-desktop-icons-toggle").addEventListener("change", (e) => {
+    saveDesktopIconPrefs(
+      { hide_desktop_icons: e.target.checked },
+      e.target.checked ? "已隐藏 Windows 桌面图标" : "已恢复显示 Windows 桌面图标"
+    );
+  });
+
+  $("#dblclick-desktop-icons-toggle").addEventListener("change", (e) => {
+    saveDesktopIconPrefs(
+      { double_click_toggle: e.target.checked },
+      e.target.checked
+        ? "已开启双击桌面空白处切换图标（仅桌面激活时监听）"
+        : "已关闭双击桌面空白处切换图标"
+    );
+  });
+
+  $("#restore-icons-on-exit-toggle").addEventListener("change", (e) => {
+    saveDesktopIconPrefs(
+      { restore_on_exit: e.target.checked },
+      e.target.checked ? "已开启退出软件时自动恢复桌面图标" : "已关闭退出时自动恢复桌面图标"
+    );
+  });
+
   $("#shutdown-daemon-btn").addEventListener("click", async () => {
     try {
       await invoke("shutdown_daemon");
@@ -2267,6 +2350,68 @@
   });
   $("#reopen-onboarding-btn").addEventListener("click", () => openOnboarding(1));
 
+  // Cross-platform In-App Uninstall Modal
+  function openUninstallModal() {
+    const descEl = $("#uninstall-modal-desc");
+    const dataRow = $("#uninstall-remove-data-row");
+    const dataDirDesc = $("#uninstall-data-dir-desc");
+    const confirmBtn = $("#uninstall-confirm-btn");
+    $("#uninstall-remove-data-toggle").checked = false;
+    confirmBtn.disabled = false;
+    confirmBtn.textContent =
+      state.uninstallMode === "windows_installer" ? "启动卸载向导" : "确认卸载";
+
+    if (state.uninstallMode === "macos_app_bundle") {
+      descEl.textContent =
+        "点击「确认卸载」后，DozeWall 将自动停止后台守护并恢复原桌面，移除登录开机自启配置与钥匙串中的 WebDAV 密码，再将 DozeWall.app 安全移入废纸篓并退出。";
+      dataRow.style.display = "block";
+    } else if (state.uninstallMode === "windows_installer") {
+      descEl.textContent =
+        "将启动 Windows 标准卸载向导，卸载前会自动恢复原桌面与被隐藏的桌面图标，并在向导末尾询问是否一并清理配置与缓存。";
+      dataRow.style.display = "none";
+    } else {
+      descEl.textContent =
+        "当前为免安装便携版：点击确认后将优雅停止后台守护、关闭开机自启并清除已保存凭据，同时自动打开程序所在目录，界面关闭后直接删除文件夹即可。";
+      dataRow.style.display = "block";
+    }
+    if (dataDirDesc) {
+      dataDirDesc.textContent = state.appDataDirDisplay
+        ? `将清理 ${state.appDataDirDisplay}（绝不删除您自定义选择的外部壁纸文件夹）`
+        : "不会删除您自定义选择的外部壁纸文件夹";
+    }
+    $("#uninstall-backdrop").classList.add("open");
+  }
+
+  function closeUninstallModal() {
+    if (state.uninstalling) return;
+    $("#uninstall-backdrop").classList.remove("open");
+  }
+
+  $("#open-uninstall-modal-btn").addEventListener("click", openUninstallModal);
+  $("#uninstall-cancel-btn").addEventListener("click", closeUninstallModal);
+  $("#uninstall-close-btn").addEventListener("click", closeUninstallModal);
+  $("#uninstall-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("#uninstall-backdrop")) closeUninstallModal();
+  });
+  $("#uninstall-confirm-btn").addEventListener("click", async () => {
+    if (state.uninstalling) return;
+    state.uninstalling = true;
+    const btn = $("#uninstall-confirm-btn");
+    btn.disabled = true;
+    btn.textContent = "正在清理...";
+    const removeUserData = $("#uninstall-remove-data-toggle").checked;
+    try {
+      const res = await invoke("uninstall_app", { remove_user_data: removeUserData });
+      showToast(res?.message || "正在完成卸载并退出...");
+    } catch (err) {
+      state.uninstalling = false;
+      btn.disabled = false;
+      btn.textContent =
+        state.uninstallMode === "windows_installer" ? "启动卸载向导" : "确认卸载";
+      showToast(`卸载未能完成：${err.message}`);
+    }
+  });
+
   // Periodic live health refresh while viewing Power tab
   setInterval(() => {
     if (state.activeView === "power" && state.daemonOnline) {
@@ -2278,9 +2423,11 @@
   async function bootstrap() {
     try {
       const data = await invoke("bootstrap");
-      state.version = data.version || "0.7.0";
+      state.version = data.version || "0.7.1";
       state.platform = data.platform || "windows";
       state.isInstalledMode = Boolean(data.is_installed_mode);
+      state.uninstallMode = data.uninstall_mode || "portable";
+      state.appDataDirDisplay = data.app_data_dir_display || "";
       state.defaultManifestUrl = data.default_manifest_url || "";
       state.config = data.config;
       state.wallpapersDirDisplay = data.wallpapers_dir_display || "";

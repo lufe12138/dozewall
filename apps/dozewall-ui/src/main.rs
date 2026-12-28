@@ -6,6 +6,7 @@ mod handlers;
 mod library;
 mod platform;
 mod rpc;
+mod uninstall;
 
 use std::borrow::Cow;
 use std::io::Cursor;

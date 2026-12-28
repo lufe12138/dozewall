@@ -183,7 +183,7 @@ jobs:
               "version": app_version,
               "tag": tag_name,
               "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "notes": f"DozeWall {tag_name}：正式新增 macOS Apple Silicon (M 系列芯片) 原生适配，提供约 3.1 MB 的 DozeWall.app / .dmg 安装包、VideoToolbox 零拷贝硬解视频壁纸、原生顶部菜单栏、免录屏权限遮挡休眠与钥匙串 WebDAV 同步，并与 Windows 版共享完整多设备同步与远程更新能力。",
+              "notes": f"DozeWall {tag_name}：新增 Windows 隐藏桌面图标与零非桌面开销的「双击桌面空白处切换」（退出自动恢复图标）、修复 macOS 27 纯白/深色自适应单色模板菜单栏图标与托盘退出同步关闭管理窗口，并补齐 Windows / macOS 双端优雅一键卸载与可选残留数据清理。",
               "release_url": f"https://github.com/{repo}/releases/tag/{tag_name}",
               "windows_x86_64": {
                   "installer_url": f"{release_base}/DozeWall-Setup-x86_64.exe",

@@ -11,7 +11,8 @@ use dozewall_core::model::{RenderState, ResourceState};
 use dozewall_core::traits::{DesktopLayerHost, EnvironmentProbe};
 
 use crate::platform::{
-    PlatformRenderer, local_time_hms, query_process_memory_snapshot, renderer_video_diagnostics,
+    PlatformRenderer, is_desktop_icons_hidden, local_time_hms, query_process_memory_snapshot,
+    renderer_video_diagnostics,
 };
 
 pub const MAX_RECENT_EVENTS: usize = 16;
@@ -157,6 +158,7 @@ where
         daemon_working_set_bytes: mem.working_set_bytes,
         daemon_private_commit_bytes: mem.private_commit_bytes,
         manual_paused: coordinator.is_manual_paused(),
+        desktop_icons_hidden: is_desktop_icons_hidden(),
         policy: coordinator.power_policy(),
         displays,
         video_metrics,
@@ -175,6 +177,12 @@ pub fn format_diagnostics_report(diag: &DaemonDiagnostics) -> String {
         if diag.policy.pause_on_battery_saver { "开" } else { "关" },
         if diag.manual_paused { "是" } else { "否" }
     ));
+    if let Some(icons_hidden) = diag.desktop_icons_hidden {
+        lines.push(format!(
+            "Windows 桌面图标: {}",
+            if icons_hidden { "已隐藏" } else { "显示中" }
+        ));
+    }
 
     let pws = diag
         .daemon_private_working_set_bytes

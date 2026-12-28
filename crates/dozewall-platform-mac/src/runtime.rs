@@ -302,6 +302,56 @@ pub fn request_quit() {
     mac_loop::request_app_stop();
 }
 
+/// 当用户从顶部菜单栏点击「退出 DozeWall 并恢复原桌面」时，同步优雅关闭同应用的管理界面（`dozewall-ui`）与 Dock 图标。
+pub fn close_sibling_ui_windows() {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+
+        let current = NSRunningApplication::currentApplication();
+        let apps = NSWorkspace::sharedWorkspace().runningApplications();
+        for i in 0..apps.count() {
+            let app = apps.objectAtIndex(i);
+            if app == current {
+                continue;
+            }
+            let is_dozewall_ui = app
+                .executableURL()
+                .and_then(|u| u.lastPathComponent())
+                .is_some_and(|name| name.to_string() == "dozewall-ui");
+            if is_dozewall_ui {
+                let _ = app.terminate();
+            }
+        }
+    }
+}
+
+/// 通过 macOS 原生 `NSFileManager::trashItemAtURL` 将指定文件或 `.app` 应用包安全移入废纸篓（无需 Finder 自动化权限，可从废纸篓找回）。
+pub fn move_path_to_trash(path: &std::path::Path) -> Result<(), PlatformError> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSFileManager, NSString, NSURL};
+
+        let path_str = NSString::from_str(&path.to_string_lossy());
+        let url = NSURL::fileURLWithPath(&path_str);
+        let fm = NSFileManager::defaultManager();
+        fm.trashItemAtURL_resultingItemURL_error(&url, None)
+            .map_err(|err| {
+                PlatformError::new(format!(
+                    "将 {} 移入废纸篓失败: {}",
+                    path.display(),
+                    err.localizedDescription()
+                ))
+            })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Err(PlatformError::new("移入废纸篓接口仅在 macOS 上可用"))
+    }
+}
+
 /// 从任意线程（菜单栏回调、IPC 线程、信号处理）安全向主事件循环投递事件。
 pub(crate) fn post_mac_event(event: MacDesktopEvent) {
     #[cfg(target_os = "macos")]

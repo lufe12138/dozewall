@@ -33,21 +33,25 @@ use windows::Win32::System::RemoteDesktop::{
 #[cfg(target_os = "windows")]
 use windows::Win32::System::SystemInformation::GetLocalTime;
 #[cfg(target_os = "windows")]
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, OpenProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow,
-    KillTimer, MSG, PBT_APMPOWERSTATUSCHANGE, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetTimer, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_CLOSE, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetMessageW,
+    GetWindowThreadProcessId, IsWindow, KillTimer, MSG, PBT_APMPOWERSTATUSCHANGE, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_INPUT, WM_LBUTTONDBLCLK,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK,
 };
 #[cfg(target_os = "windows")]
-use windows::core::{BOOL, w};
+use windows::core::{BOOL, PWSTR, w};
 
 #[cfg(target_os = "windows")]
 const WM_DOZEWALL_SHELL_RESTARTED: u32 = WM_APP + 1;
@@ -69,6 +73,8 @@ const WM_DOZEWALL_TRAY_MENU: u32 = WM_APP + 8;
 const WM_DOZEWALL_TRAY_DBLCLICK: u32 = WM_APP + 9;
 #[cfg(target_os = "windows")]
 const WM_DOZEWALL_IPC_COMMAND: u32 = WM_APP + 10;
+#[cfg(target_os = "windows")]
+const WM_DOZEWALL_DESKTOP_DBLCLICK: u32 = WM_APP + 11;
 #[cfg(target_os = "windows")]
 const DIAGNOSTICS_TIMER_ID: usize = 1;
 #[cfg(target_os = "windows")]
@@ -113,6 +119,8 @@ pub enum WinDesktopEvent {
     TrayDoubleClicked,
     /// 本地 IPC 管道收到来自 `dozewall-ui` 或命令行的新控制指令。
     IpcCommandReceived,
+    /// 用户双击了桌面空白区域，请求一键切换桌面图标显隐。
+    DesktopBlankDoubleClicked,
 }
 
 /// 后台守护进程单实例互斥守卫（防止重复启动多个 `dozewalld` 实例互相争抢桌面夹层）。
@@ -219,6 +227,47 @@ pub fn request_quit() {
             }
         }
     }
+}
+
+/// 当用户从系统托盘点击「退出并恢复原桌面」时，优雅关闭同机打开的 `dozewall-ui.exe` 管理窗口。
+pub fn close_sibling_ui_windows() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let my_pid = GetCurrentProcessId();
+        let _ = EnumWindows(Some(close_ui_window_enum_proc), LPARAM(my_pid as isize));
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn close_ui_window_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let my_pid = lparam.0 as u32;
+    let mut pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+        if pid == 0 || pid == my_pid {
+            return BOOL(1);
+        }
+        let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return BOOL(1);
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &raw mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(proc_handle);
+        if ok && len > 0 {
+            let path = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+            if path.ends_with("\\dozewall-ui.exe") {
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    BOOL(1)
 }
 
 /// 返回本地时间 `HH:MM:SS` 文本（用于记录遮挡暂停与深度休眠切换历史）。
@@ -414,6 +463,7 @@ impl Drop for WinProcessGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
         unsafe {
+            crate::desktop_icons::shutdown_double_click_listener();
             WATCHER_HWND_RAW.store(0, Ordering::SeqCst);
             if self.watcher_hwnd_raw != 0 {
                 let hwnd = HWND(self.watcher_hwnd_raw as *mut c_void);
@@ -493,6 +543,10 @@ where
                 }
                 WM_DOZEWALL_IPC_COMMAND => {
                     on_desktop_event(WinDesktopEvent::IpcCommandReceived);
+                    continue;
+                }
+                WM_DOZEWALL_DESKTOP_DBLCLICK => {
+                    on_desktop_event(WinDesktopEvent::DesktopBlankDoubleClicked);
                     continue;
                 }
                 WM_DOZEWALL_REQUEST_QUIT => {
@@ -682,6 +736,21 @@ unsafe extern "system" fn watcher_wnd_proc(
             return LRESULT(0);
         }
         return LRESULT(0);
+    }
+
+    if msg == WM_INPUT {
+        if crate::desktop_icons::handle_raw_input_message(lparam) {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_DOZEWALL_DESKTOP_DBLCLICK,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+        // 按 MSDN 要求，处理完 WM_INPUT 后必须继续交由 DefWindowProcW 清理内部资源
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
     if msg == WM_CLOSE {

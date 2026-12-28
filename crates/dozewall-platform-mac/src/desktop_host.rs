@@ -72,6 +72,7 @@ impl DesktopLayerHost for MacDesktopLayerHost {
             {
                 surface.window.orderOut(None);
                 surface.window.close();
+                objc2_quartz_core::CATransaction::flush();
             }
             #[cfg(not(target_os = "macos"))]
             let _ = surface;
@@ -82,9 +83,12 @@ impl DesktopLayerHost for MacDesktopLayerHost {
     fn detach_all(&mut self) -> Result<(), PlatformError> {
         let removed = self.surfaces.drain_all();
         #[cfg(target_os = "macos")]
-        for surface in removed {
-            surface.window.orderOut(None);
-            surface.window.close();
+        {
+            for surface in removed {
+                surface.window.orderOut(None);
+                surface.window.close();
+            }
+            objc2_quartz_core::CATransaction::flush();
         }
         #[cfg(not(target_os = "macos"))]
         let _ = removed;
