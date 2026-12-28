@@ -57,7 +57,8 @@
   // ==================== Live Application State ====================
   const state = {
     activeView: "library",
-    version: "0.6.0",
+    version: "0.7.0",
+    platform: "windows",
     isInstalledMode: false,
     defaultManifestUrl: "",
     daemonOnline: false,
@@ -977,7 +978,9 @@
         trayDesc.textContent = state.diagnostics.tray_status_note;
       } else {
         trayDesc.textContent =
-          "右键托盘可快速暂停、查看资源占用、打开本界面或退出恢复原桌面";
+          state.platform === "macos"
+            ? "点击顶部菜单栏图标可快速暂停、查看资源占用、打开本界面或退出恢复原桌面"
+            : "右键托盘可快速暂停、查看资源占用、打开本界面或退出恢复原桌面";
       }
     }
     $("#wallpapers-dir-desc").textContent = `${state.wallpapersDirDisplay} · 已用 ${formatMb(state.wallpapersBytes)}`;
@@ -1091,8 +1094,9 @@
       : "已保存 · 待填密码";
     $("#sync-unconfigured-pill").style.display = configured ? "none" : "inline-flex";
     $("#sync-clear-pwd-btn").style.display = state.hasSyncPassword ? "inline-flex" : "none";
+    const credVaultName = state.platform === "macos" ? "macOS 钥匙串" : "系统凭据管理器";
     $("#sync-pass-hint").textContent = state.hasSyncPassword
-      ? "已安全保存在系统凭据管理器（留空不改密码）"
+      ? `已安全保存在${credVaultName}（留空不改密码）`
       : "仅存系统凭据库，绝不写配置文件";
 
     $("#sync-server-summary").textContent = configured
@@ -1158,9 +1162,14 @@
   function renderUpdateSection() {
     if (!state.config) return;
     const upd = state.config.updates || {};
-    $("#install-mode-pill").textContent = state.isInstalledMode
-      ? "安装版 · 支持静默升级"
-      : "绿色版 · 支持向导升级";
+    $("#install-mode-pill").textContent =
+      state.platform === "macos"
+        ? state.isInstalledMode
+          ? "macOS 应用包 · 支持一键下载 DMG"
+          : "macOS 独立运行 · 支持下载 DMG"
+        : state.isInstalledMode
+        ? "安装版 · 支持静默升级"
+        : "绿色版 · 支持向导升级";
     $("#auto-update-toggle").checked = upd.auto_check_on_open !== false;
 
     const checkBtn = $("#check-update-btn");
@@ -1197,6 +1206,8 @@
       installBtn.disabled = state.updateInstalling;
       installBtn.textContent = state.updateInstalling
         ? "正在下载并校验..."
+        : state.platform === "macos"
+        ? "下载并打开 DMG 安装镜像"
         : state.isInstalledMode
         ? "下载并静默更新"
         : "下载并启动安装向导";
@@ -2267,7 +2278,8 @@
   async function bootstrap() {
     try {
       const data = await invoke("bootstrap");
-      state.version = data.version || "0.6.0";
+      state.version = data.version || "0.7.0";
+      state.platform = data.platform || "windows";
       state.isInstalledMode = Boolean(data.is_installed_mode);
       state.defaultManifestUrl = data.default_manifest_url || "";
       state.config = data.config;

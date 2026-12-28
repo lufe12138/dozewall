@@ -216,7 +216,15 @@ fn main() {
         .build(&event_loop)
         .expect("创建 DozeWall 管理窗口失败");
 
-    let webview_data_dir = app_data_dir().join("webview2");
+    // macOS 安装原生应用与编辑菜单，保证 WKWebView 输入框支持 Cmd+C / Cmd+V / Cmd+A / Cmd+Q
+    platform::install_ui_standard_menu();
+
+    let webview_dir_name = if cfg!(target_os = "macos") {
+        "webview"
+    } else {
+        "webview2"
+    };
+    let webview_data_dir = app_data_dir().join(webview_dir_name);
     let mut web_context = WebContext::new(Some(webview_data_dir));
 
     let proto_state = state.clone();

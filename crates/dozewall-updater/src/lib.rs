@@ -42,7 +42,7 @@ impl fmt::Display for UpdaterError {
 
 impl std::error::Error for UpdaterError {}
 
-/// 云端发布清单 `latest.json` 结构。
+/// 云端发布清单 `latest.json` 结构（同时支持 Windows x86_64 与 macOS Apple Silicon 资产）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseManifest {
     pub version: String,
@@ -56,6 +56,8 @@ pub struct ReleaseManifest {
     pub release_url: String,
     #[serde(default)]
     pub windows_x86_64: Option<WindowsReleaseAssets>,
+    #[serde(default)]
+    pub macos_aarch64: Option<MacOsReleaseAssets>,
 }
 
 /// Windows x86_64 发行包资产信息（含安装版与绿色版 SHA-256 指纹）。
@@ -71,6 +73,21 @@ pub struct WindowsReleaseAssets {
     pub portable_sha256: String,
     #[serde(default)]
     pub portable_size_bytes: u64,
+}
+
+/// macOS Apple Silicon (arm64) 发行包资产信息（含 `.dmg` 安装镜像与 `.zip` 应用包指纹）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacOsReleaseAssets {
+    pub dmg_url: String,
+    pub dmg_sha256: String,
+    #[serde(default)]
+    pub dmg_size_bytes: u64,
+    #[serde(default)]
+    pub app_zip_url: String,
+    #[serde(default)]
+    pub app_zip_sha256: String,
+    #[serde(default)]
+    pub app_zip_size_bytes: u64,
 }
 
 /// 返回给管理界面的结构化更新检查结果。
@@ -136,12 +153,19 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
-/// 检测当前程序是否通过 Inno Setup 安装版运行（同目录存在 `unins000.exe` 或位于用户 `Programs\DozeWall`）。
+/// 检测当前程序是否以标准安装形态运行（Windows Inno Setup 安装版，或 macOS `.app` 应用包）。
 pub fn detect_is_installed_mode() -> bool {
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
     if let Some(dir) = exe.parent() {
+        #[cfg(target_os = "macos")]
+        {
+            let path_str = dir.to_string_lossy();
+            if path_str.contains(".app/Contents/MacOS") {
+                return true;
+            }
+        }
         if dir.join("unins000.exe").is_file() {
             return true;
         }
@@ -190,20 +214,37 @@ pub fn check_for_updates(
     parse_update_manifest(&body, current_version)
 }
 
-/// 解析已下载的更新清单 JSON（纯逻辑可单测）。
+/// 解析已下载的更新清单 JSON（按当前平台提取对应安装包与 SHA-256 指纹）。
 pub fn parse_update_manifest(
     raw_json: &str,
     current_version: &str,
 ) -> Result<UpdateCheckResult, UpdaterError> {
+    parse_update_manifest_for_os(raw_json, current_version, cfg!(target_os = "macos"))
+}
+
+/// 按目标操作系统（macOS / Windows）解析更新清单（纯逻辑可跨平台单测）。
+pub fn parse_update_manifest_for_os(
+    raw_json: &str,
+    current_version: &str,
+    is_macos: bool,
+) -> Result<UpdateCheckResult, UpdaterError> {
     let manifest: ReleaseManifest = serde_json::from_str(raw_json)
         .map_err(|e| UpdaterError::new(format!("更新清单 JSON 格式无效: {e}")))?;
 
-    let assets = manifest
-        .windows_x86_64
-        .ok_or_else(|| UpdaterError::new("更新清单缺少 windows_x86_64 安装包信息"))?;
+    let (raw_url, raw_sha, installer_size_bytes) = if is_macos {
+        let assets = manifest
+            .macos_aarch64
+            .ok_or_else(|| UpdaterError::new("更新清单暂未包含 macOS Apple Silicon (macos_aarch64) 安装包"))?;
+        (assets.dmg_url, assets.dmg_sha256, assets.dmg_size_bytes)
+    } else {
+        let assets = manifest
+            .windows_x86_64
+            .ok_or_else(|| UpdaterError::new("更新清单缺少 windows_x86_64 安装包信息"))?;
+        (assets.installer_url, assets.installer_sha256, assets.installer_size_bytes)
+    };
 
-    let installer_url = validate_https_update_url(&assets.installer_url)?;
-    let installer_sha256 = normalize_sha256_hex(&assets.installer_sha256)?;
+    let installer_url = validate_https_update_url(&raw_url)?;
+    let installer_sha256 = normalize_sha256_hex(&raw_sha)?;
     let update_available = is_newer_version(current_version, &manifest.version);
 
     Ok(UpdateCheckResult {
@@ -216,7 +257,7 @@ pub fn parse_update_manifest(
         release_url: manifest.release_url,
         installer_url,
         installer_sha256,
-        installer_size_bytes: assets.installer_size_bytes,
+        installer_size_bytes,
         is_installed_mode: detect_is_installed_mode(),
     })
 }
@@ -263,8 +304,15 @@ where
         .map_err(|e| UpdaterError::new(format!("创建更新临时目录失败: {e}")))?;
 
     let safe_ver = sanitize_version_for_filename(version);
-    let final_path = updates_dir.join(format!("DozeWall-Setup-{safe_ver}.exe"));
-    let part_path = updates_dir.join(format!("DozeWall-Setup-{safe_ver}.exe.part"));
+    let filename = if cfg!(target_os = "macos") || url.to_ascii_lowercase().ends_with(".dmg") {
+        format!("DozeWall-{safe_ver}-macos-arm64.dmg")
+    } else if url.to_ascii_lowercase().ends_with(".zip") {
+        format!("DozeWall-{safe_ver}.zip")
+    } else {
+        format!("DozeWall-Setup-{safe_ver}.exe")
+    };
+    let final_path = updates_dir.join(&filename);
+    let part_path = updates_dir.join(format!("{filename}.part"));
 
     // 若本地已缓存同版本安装包且 SHA-256 完全匹配，免重复下载直接复用
     if final_path.is_file() && verify_file_sha256(&final_path, &expected).is_ok() {
@@ -343,10 +391,10 @@ where
     Ok(final_path)
 }
 
-/// 启动已通过 SHA-256 核验的 Windows Inno Setup 安装程序。
+/// 启动已通过 SHA-256 核验的新版安装程序或镜像。
 ///
-/// - `silent = true`（已通过安装版安装）：执行静默无缝覆盖更新，完成后由安装器自动恢复 `dozewalld --restore`；
-/// - `silent = false`（绿色压缩包升级）：弹出清晰图形安装向导，方便用户确认安装目录并过渡到安装版。
+/// - Windows：`silent = true` 静默覆盖安装并自动重开界面；`silent = false` 弹出图形安装向导；
+/// - macOS：通过 `/usr/bin/open` 挂载并打开已校验的 `.dmg` 安装镜像，方便用户直接拖入“应用程序”覆盖升级。
 pub fn launch_verified_installer(installer_path: &Path, silent: bool) -> Result<(), UpdaterError> {
     if !installer_path.is_file() {
         return Err(UpdaterError::new("待执行的安装程序不存在"));
@@ -365,12 +413,20 @@ pub fn launch_verified_installer(installer_path: &Path, silent: bool) -> Result<
         Ok(())
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
     {
         let _ = silent;
-        Err(UpdaterError::new(
-            "当前仅支持在 Windows 上自动拉起 .exe 安装程序",
-        ))
+        std::process::Command::new("/usr/bin/open")
+            .arg(installer_path)
+            .spawn()
+            .map_err(|e| UpdaterError::new(format!("打开 macOS 安装镜像失败: {e}")))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = silent;
+        Err(UpdaterError::new("当前操作系统暂不支持自动拉起安装程序"))
     }
 }
 
@@ -430,27 +486,39 @@ mod tests {
 
     #[test]
     fn parses_release_manifest_and_detects_available_update() {
-        let sha = "a".repeat(64);
+        let win_sha = "a".repeat(64);
+        let mac_sha = "b".repeat(64);
         let raw = format!(
             r#"{{
-                "version": "0.5.1",
-                "tag": "v0.5.1",
+                "version": "0.7.0",
+                "tag": "v0.7.0",
                 "published_at": "2026-12-28T00:00:00Z",
-                "notes": "修复若干小问题并优化启动速度",
-                "release_url": "https://github.com/lufe12138/dozewall/releases/tag/v0.5.1",
+                "notes": "支持 Windows 与 macOS Apple Silicon 双平台",
+                "release_url": "https://github.com/lufe12138/dozewall/releases/tag/v0.7.0",
                 "windows_x86_64": {{
-                    "installer_url": "https://github.com/lufe12138/dozewall/releases/download/v0.5.1/DozeWall-Setup-x86_64.exe",
-                    "installer_sha256": "{sha}",
-                    "installer_size_bytes": 2100000
+                    "installer_url": "https://github.com/lufe12138/dozewall/releases/download/v0.7.0/DozeWall-Setup-x86_64.exe",
+                    "installer_sha256": "{win_sha}",
+                    "installer_size_bytes": 3200000
+                }},
+                "macos_aarch64": {{
+                    "dmg_url": "https://github.com/lufe12138/dozewall/releases/download/v0.7.0/DozeWall-macos-arm64.dmg",
+                    "dmg_sha256": "{mac_sha}",
+                    "dmg_size_bytes": 2400000
                 }}
             }}"#
         );
-        let res = parse_update_manifest(&raw, "0.5.0").expect("parse manifest");
-        assert!(res.update_available);
-        assert_eq!(res.latest_version, "0.5.1");
-        assert_eq!(res.installer_sha256, sha);
+        let win_res = parse_update_manifest_for_os(&raw, "0.6.4", false).expect("parse win");
+        assert!(win_res.update_available);
+        assert_eq!(win_res.latest_version, "0.7.0");
+        assert_eq!(win_res.installer_sha256, win_sha);
 
-        let same = parse_update_manifest(&raw, "0.5.1").expect("parse same");
+        let mac_res = parse_update_manifest_for_os(&raw, "0.6.4", true).expect("parse mac");
+        assert!(mac_res.update_available);
+        assert_eq!(mac_res.latest_version, "0.7.0");
+        assert_eq!(mac_res.installer_sha256, mac_sha);
+        assert!(mac_res.installer_url.ends_with(".dmg"));
+
+        let same = parse_update_manifest(&raw, "0.7.0").expect("parse same");
         assert!(!same.update_available);
     }
 

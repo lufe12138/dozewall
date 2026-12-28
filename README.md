@@ -12,7 +12,7 @@
     <a href="https://github.com/lufe12138/dozewall/releases/latest">
       <img src="https://img.shields.io/github/v/release/lufe12138/dozewall?style=flat-square&color=006BE6&label=Release" alt="Latest Release" />
     </a>
-    <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D4?style=flat-square" alt="Platform Windows" />
+    <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20%7C%20macOS%20Apple%20Silicon-0078D4?style=flat-square" alt="Platform Windows and macOS" />
     <img src="https://img.shields.io/badge/Built%20with-Rust%202024-DEA584?style=flat-square" alt="Rust" />
     <img src="https://img.shields.io/badge/Daemon%20RAM-~1.7%20MB-0E683D?style=flat-square" alt="Daemon RAM" />
     <a href="LICENSE">
@@ -98,18 +98,43 @@ DozeWall 提供**高亮纯白 / 沉静深色 / 跟随系统**与 **6 种强调�
 | **4K 动态壁纸播放中（D3D11 硬件零拷贝直出）** | **1.7 MiB** | 137.6 MiB（CPU ~0.3%） | 187.7 MiB | **0 MB（关窗即退）** |
 | **桌面被窗口遮挡 ≥ 95%** | **1.7 MiB** | 自动冻结保帧（CPU ≈ 0%） | 保帧待命 | **0 MB（关窗即退）** |
 
+### macOS Apple Silicon（M 系列芯片实测）
+
+> 测试环境：macOS · Apple Silicon (`arm64`) · `2560×1440` 显示器 · Apple VideoToolbox 硬件零拷贝
+
+| 运行场景 | 后台守护 `dozewalld` 内存（活动监视器口径） | 独立二进制体积 | 管理界面 `dozewall-ui` |
+| :--- | :---: | :---: | :---: |
+| **空载待机（含顶部菜单栏，不占 Dock）** | **6.3 ～ 11.8 MiB** | `1.1 MB`（DMG 整体仅 `3.1 MB`） | **0 MB（关窗即退）** |
+| **2K 静态壁纸挂载中（CALayer 硬件合成）** | **15.6 MiB** | 同上 | **0 MB（关窗即退）** |
+| **1080p 动态视频播放中（AVPlayerLayer 硬解）** | **16.4 MiB** | 同上 | **0 MB（关窗即退）** |
+
 ---
 
 ## 下载与安装
 
-无需安装 Rust 环境，直接在 GitHub 右侧 [**Releases**](https://github.com/lufe12138/dozewall/releases/latest) 下载最新版本：
+无需安装 Rust 环境，直接在 GitHub 右侧 [**Releases**](https://github.com/lufe12138/dozewall/releases/latest) 下载对应系统的最新版本：
+
+### Windows 10 / 11（x86_64）
 
 - **推荐安装版**：`DozeWall-Setup-x86_64.exe`
   - 免管理员权限安装至当前用户目录，自动创建快捷方式与可选开机自启，支持软件内一键静默更新与干净卸载。
 - **免安装绿色版**：`dozewall-windows-x86_64.zip`
   - 解压后双击 `dozewall-ui.exe` 即可使用，同样支持检查更新与向导升级。
 
-> **使用提示**：如果电脑正在运行 Wallpaper Engine、Lively Wallpaper 等其他动态壁纸软件，建议先退出它们，避免同时争抢 Windows 桌面夹层。
+> **Windows 使用提示**：如果电脑正在运行 Wallpaper Engine、Lively Wallpaper 等其他动态壁纸软件，建议先退出它们，避免同时争抢 Windows 桌面夹层。
+
+### macOS Apple Silicon（M1 / M2 / M3 / M4 系列）
+
+- **推荐安装镜像**：`DozeWall-macos-arm64.dmg`（仅约 `3.1 MB`）
+  - 双击打开镜像，将 `DozeWall.app` 拖入「应用程序」文件夹即可使用；
+  - 同样提供免挂载归档 `DozeWall-macos-arm64.zip`。
+- **首次打开提示处理**：本项目为个人开源发布，暂未购买苹果商业公证签名。如果系统提示“无法验证开发者”或“已损坏”，在终端运行一次下方命令清除下载隔离标记后即可正常打开：
+
+```bash
+xattr -cr /Applications/DozeWall.app
+```
+
+- **原生体验特点**：后台守护自动以菜单栏模式（`Accessory`）运行，不占 Dock 也不进 `Cmd+Tab`；窗口遮挡与全屏休眠**无需申请“屏幕录制”权限**；WebDAV 密码直接安全存入 macOS 系统钥匙串。
 
 ### 方式一：图形管理中心（推荐）
 
@@ -176,6 +201,7 @@ DozeWall 提供**高亮纯白 / 沉静深色 / 跟随系统**与 **6 种强调�
 
 - `crates/dozewall-core`：跨平台核心调度器、屏幕身份绑定、布局算法、IPC 协议与持久化配置
 - `crates/dozewall-platform-win`：Windows 桌面夹层挂载（WorkerW / 24H2+）、D3D11 独立解码子进程、遮挡/游戏探测、系统凭据库与原生高分屏托盘菜单
+- `crates/dozewall-platform-mac`：macOS Apple Silicon 原生桌面层挂载（`NSWindow` + `kCGDesktopWindowLevel`）、`AVQueuePlayer`/`AVPlayerLooper` VideoToolbox 硬解、免录屏权限遮挡探测、原生菜单栏、钥匙串与 `LaunchAgents` 自启
 - `crates/dozewall-sources`：壁纸源插件抽象、内置必应 UHD 4K / Wallhaven / 自定义 JSON 源与安全流式下载器
 - `crates/dozewall-sync`：SHA-256 增量去重 WebDAV 同步引擎（仅由 UI 按需调用，零后台常驻）
 - `crates/dozewall-updater`：SHA-256 强制校验的按需远程更新引擎
@@ -192,7 +218,7 @@ DozeWall 提供**高亮纯白 / 沉静深色 / 跟随系统**与 **6 种强调�
 - [x] 必应每日 4K / Wallhaven / 自定义 JSON 动态壁纸源
 - [x] 自定义壁纸存储目录 + WebDAV 多设备同步（手动三操作 + 按需自动同步 + 折叠脱敏）
 - [x] Inno Setup 免管理员安装器 + SHA-256 校验软件内静默更新
-- [ ] macOS 平台适配（`NSWindow` 桌面层 + AVFoundation / Metal 低占用渲染）
+- [x] macOS Apple Silicon 平台适配（`NSWindow` 桌面层 + `AVPlayerLayer` 苹果硬件零拷贝 + 原生菜单栏 + `.app`/`.dmg` 自动打包）
 
 ---
 

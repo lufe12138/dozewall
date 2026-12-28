@@ -59,6 +59,15 @@
 - **背景**：项目希望保持对个人、开源社区和常规商业用户的自由使用权限，同时防范存在不对称科研封锁或 VIP 封闭门禁的 AI 实体抓取代码训练。
 - **决策**：根目录引入完整 [MITNC-1.1](../LICENSE)（`LicenseRef-MITNC-1.1`），Cargo 工作区统一改为 `license-file = "LICENSE"`（兼容 Cargo 元数据规范），并在 README 中如实标明其源码可用（Source-Available）属性。
 
+### ADR-011：macOS Apple Silicon 原生适配与双平台发行（`v0.7.0`）
+- **背景**：项目完成 Windows 稳定闭环后启动 macOS 适配，目标聚焦 Apple Silicon（M 系列芯片），延续零浏览器打包、极低内存与免敏感权限原则。
+- **决策**：
+  - 新增 `crates/dozewall-platform-mac`，复用工作区已有的 `objc2 0.6 / 0.3.2` 绑定，零第三方重型解码库；
+  - 桌面窗口层级取 `kCGDesktopWindowLevel + 1`（实测严格位于系统壁纸之上、桌面图标层 `DesktopIconWindow` 之下 19 级）；
+  - 视频使用苹果原生 `AVQueuePlayer + AVPlayerLooper + AVPlayerLayer`（关闭防息屏锁），实测播放 1080p H.264 视频整进程 `phys_footprint` 仅 `16.4 MB`（苹果由系统级 `VTDecoderXPCService` 自动隔离硬件解码，无需自建额外视频子进程）；
+  - `dozewall-ui` 在 macOS 自动注册标准 Edit 菜单确保 WKWebView 输入框支持 `Cmd+C/V/A`；
+  - `scripts/build-macos-bundle.sh` 仅靠系统自带 `sips / iconutil / codesign / ditto / hdiutil` 输出 `3.1 MB` 的 `.dmg` 镜像并接入双平台 GitHub Actions 自动发布。
+
 ---
 
 ## 第二部分：实机排坑录（Hard-Won Bug Postmortems）

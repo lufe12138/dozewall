@@ -261,7 +261,7 @@ mod mac_impl {
                     }
                 }
             }
-            surf.window.orderBack(None);
+            surf.window.orderFrontRegardless();
         }) {
             return Ok(());
         }
@@ -276,8 +276,9 @@ mod mac_impl {
             )
         };
 
-        // 挂载在桌面图标正下方、系统壁纸之上（kCGDesktopWindowLevel）
-        let desktop_level = CGWindowLevelForKey(CGWindowLevelKey::DesktopWindowLevelKey) as isize;
+        // 挂载在系统壁纸之上（DesktopWindow + 1）、严格位于桌面图标层（DesktopIconWindow = +20）之下
+        let desktop_level =
+            CGWindowLevelForKey(CGWindowLevelKey::DesktopWindowLevelKey) as isize + 1;
         window.setLevel(desktop_level);
         window.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -294,7 +295,7 @@ mod mac_impl {
             content_view.setWantsLayer(true);
         }
 
-        window.orderBack(None);
+        window.orderFrontRegardless();
 
         surfaces.insert(MacDesktopSurface {
             display_id: display.id.clone(),

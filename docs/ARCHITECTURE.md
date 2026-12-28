@@ -107,14 +107,14 @@ flowchart LR
 
 ---
 
-## 四、未来扩展 macOS 平台映射表
+## 四、Windows 与 macOS 双平台实现对照表
 
-| 核心接口 / 能力 | Windows 实现（已落地） | macOS 规划实现（`dozewall-platform-mac`） |
+| 核心接口 / 能力 | Windows 实现（`dozewall-platform-win`） | macOS Apple Silicon 实现（`dozewall-platform-mac`） |
 | :--- | :--- | :--- |
-| 稳定屏幕身份 `DisplayId` | `QueryDisplayConfig` `monitorDevicePath` | `CGDisplayCreateUUIDFromDisplayID` |
-| 桌面图层挂载 `DesktopLayerHost` | `Progman` / `WorkerW` 24H2 双模式 | 无边框 `NSWindow`（`kCGDesktopWindowLevel`，`canJoinAllSpaces \| stationary`） |
-| 视频/静态渲染 `WallpaperRenderer` | WIC / D3D11 零拷贝隔离解码子进程 | `NSImage` / `AVQueuePlayer + AVPlayerLooper + Metal` |
-| 遮挡与休眠探测 `EnvironmentProbe` | `EnumWindows` 分屏网格 + 全屏游戏 + 节电/锁屏 | `CGWindowListCopyWindowInfo` + `NSProcessInfo.isLowPowerModeEnabled` |
-| 本地进程通信 | Windows Named Pipe（`\\.\pipe\dozewalld-v1`） | Unix Domain Socket（`$TMPDIR/dozewalld-v1.sock`） |
-| 系统凭据存储 | Windows Credential Manager (`CredWriteW` / `CredReadW`) | macOS Keychain (`SecItemAdd` / `SecItemCopyMatching`) |
-| 托盘与自启 | 纯 Win32 托盘浮窗 + `HKCU\...\Run` | `NSStatusItem` + `SMAppService` |
+| 稳定屏幕身份 `DisplayId` | `QueryDisplayConfig` `monitorDevicePath` | `CGDisplayCreateUUIDFromDisplayID` (`mac-uuid:...`) |
+| 桌面图层挂载 `DesktopLayerHost` | `Progman` / `WorkerW` 24H2 双模式 | 无边框 `NSWindow`（`kCGDesktopWindowLevel + 1`，全 Space 固定 + 鼠标穿透） |
+| 视频/静态渲染 `WallpaperRenderer` | WIC / D3D11 零拷贝隔离解码子进程 | `NSImage` + `CALayer` / `AVQueuePlayer + AVPlayerLooper + AVPlayerLayer`（VideoToolbox 硬解） |
+| 遮挡与休眠探测 `EnvironmentProbe` | `EnumWindows` 分屏网格 + 全屏游戏 + 节电/锁屏 | 免录屏权限 `CGWindowListCopyWindowInfo` 分屏网格 + 锁屏通知 + `isLowPowerModeEnabled` |
+| 本地进程通信 | Windows Named Pipe（`\\.\pipe\dozewalld-v1`） | Unix Domain Socket（`~/Library/Application Support/DozeWall/dozewalld-v1.sock`）+ 主队列唤醒 |
+| 系统凭据存储 | Windows Credential Manager (`CredWriteW` / `CredReadW`) | macOS Keychain（`/usr/bin/security` 登录钥匙串） |
+| 托盘与自启 | 纯 Win32 托盘浮窗 + `HKCU\...\Run` | 原生 `NSStatusBar` + `NSMenu`（`Accessory` 无 Dock）+ `~/Library/LaunchAgents/` |

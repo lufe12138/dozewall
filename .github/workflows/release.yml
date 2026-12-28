@@ -1,4 +1,4 @@
-name: Build and Release Windows Package
+name: Build and Release Windows & macOS Packages
 
 on:
   push:
@@ -26,7 +26,7 @@ jobs:
       - name: Build optimized release binaries
         run: cargo build --workspace --release --locked
 
-      - name: Assemble portable zip, Inno Setup installer, checksums, and update manifest
+      - name: Assemble Windows portable zip and Inno Setup installer
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -38,17 +38,10 @@ jobs:
             throw "Failed to read workspace version from Cargo.toml"
           }
 
-          $tagName = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) {
-            $env:GITHUB_REF_NAME
-          } else {
-            "v$appVersion"
-          }
-          $repo = $env:GITHUB_REPOSITORY
-          if (-not $repo) { $repo = "lufe12138/dozewall" }
-
           $stageDir = (Resolve-Path ".").Path + "\dist\dozewall-windows-x86_64"
-          $distDir = (Resolve-Path ".").Path + "\dist"
+          $distDir = (Resolve-Path ".").Path + "\dist\windows"
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
           Copy-Item "target/release/dozewalld.exe" -Destination $stageDir
           Copy-Item "target/release/dozewall-ui.exe" -Destination $stageDir
           Copy-Item "README.md" -Destination $stageDir
@@ -79,62 +72,158 @@ jobs:
             throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
           }
 
-          $installerPath = "$distDir\DozeWall-Setup-x86_64.exe"
-          if (-not (Test-Path $installerPath)) {
-            throw "Expected installer output not found: $installerPath"
+          if (-not (Test-Path "$distDir\DozeWall-Setup-x86_64.exe")) {
+            throw "Expected Windows installer not found"
           }
 
-          # 3. SHA-256 Checksums
-          $installerHash = (Get-FileHash -Path $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $installerSize = (Get-Item $installerPath).Length
-          $zipSize = (Get-Item $zipPath).Length
-
-          $checksumLines = @(
-            "$installerHash  DozeWall-Setup-x86_64.exe"
-            "$zipHash  dozewall-windows-x86_64.zip"
-          )
-          [System.IO.File]::WriteAllText("$distDir\SHA256SUMS.txt", ($checksumLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
-
-          # 4. Update Manifest (latest.json) for dozewall-updater
-          $releaseBase = "https://github.com/$repo/releases/download/$tagName"
-          $manifest = [ordered]@{
-            version = $appVersion
-            tag = $tagName
-            published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            notes = "DozeWall $tagName：重构 WebDAV 云端同步界面——新增醒目的「双向同步 / 上传到云端 / 从云端下载」三大操作按钮，服务器配置保存后自动折叠并脱敏隐藏路径与账号，新增「开界面自动同步（10 分钟冷却）」与「改动 5 秒后自动增量上传」双开关（关窗继续保持零后台联网）。"
-            release_url = "https://github.com/$repo/releases/tag/$tagName"
-            windows_x86_64 = [ordered]@{
-              installer_url = "$releaseBase/DozeWall-Setup-x86_64.exe"
-              installer_sha256 = $installerHash
-              installer_size_bytes = $installerSize
-              portable_url = "$releaseBase/dozewall-windows-x86_64.zip"
-              portable_sha256 = $zipHash
-              portable_size_bytes = $zipSize
-            }
-          }
-          $manifestJson = $manifest | ConvertTo-Json -Depth 4
-          [System.IO.File]::WriteAllText("$distDir\latest.json", $manifestJson + "`n", (New-Object System.Text.UTF8Encoding($false)))
-
-          Write-Host "Built installer ($installerSize bytes, sha256=$installerHash) and zip ($zipSize bytes)"
-
-      - name: Upload build artifacts
+      - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dozewall-windows-x86_64-release
+          name: dozewall-windows-x86_64
           path: |
-            dist/DozeWall-Setup-x86_64.exe
-            dist/dozewall-windows-x86_64.zip
-            dist/latest.json
-            dist/SHA256SUMS.txt
+            dist/windows/DozeWall-Setup-x86_64.exe
+            dist/windows/dozewall-windows-x86_64.zip
+
+  package-macos:
+    name: macOS Apple Silicon (arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon runner architecture
+        run: |
+          uname -m
+          sw_vers
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace --locked
+
+      - name: Build optimized Apple Silicon release binaries
+        run: cargo build --release --locked --target aarch64-apple-darwin -p dozewalld -p dozewall-ui
+
+      - name: Assemble DozeWall.app, DMG image, and ZIP archive
+        run: |
+          chmod +x scripts/build-macos-bundle.sh
+          ./scripts/build-macos-bundle.sh "" "target/aarch64-apple-darwin/release" "dist/macos"
+          codesign --verify --deep --strict dist/macos/DozeWall.app
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dozewall-macos-arm64
+          path: |
+            dist/macos/DozeWall-macos-arm64.dmg
+            dist/macos/DozeWall-macos-arm64.zip
+
+  publish-release:
+    name: Assemble Manifest & Publish GitHub Release
+    needs: [package-windows, package-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dozewall-windows-x86_64
+          path: dist/release
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: dozewall-macos-arm64
+          path: dist/release
+
+      - name: Generate unified SHA256SUMS.txt and latest.json
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, re
+
+          cargo = open("Cargo.toml", encoding="utf-8").read()
+          m = re.search(r'^version\s*=\s*"([^"]+)"', cargo, re.M)
+          assert m, "Failed to read workspace version from Cargo.toml"
+          app_version = m.group(1)
+
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          tag_name = ref_name if ref_name.startswith("v") else f"v{app_version}"
+          repo = os.environ.get("GITHUB_REPOSITORY") or "lufe12138/dozewall"
+          release_base = f"https://github.com/{repo}/releases/download/{tag_name}"
+
+          dist = "dist/release"
+          def inspect_asset(name):
+              path = os.path.join(dist, name)
+              h = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              return h.hexdigest(), os.path.getsize(path)
+
+          win_exe_sha, win_exe_size = inspect_asset("DozeWall-Setup-x86_64.exe")
+          win_zip_sha, win_zip_size = inspect_asset("dozewall-windows-x86_64.zip")
+          mac_dmg_sha, mac_dmg_size = inspect_asset("DozeWall-macos-arm64.dmg")
+          mac_zip_sha, mac_zip_size = inspect_asset("DozeWall-macos-arm64.zip")
+
+          checksum_lines = [
+              f"{win_exe_sha}  DozeWall-Setup-x86_64.exe",
+              f"{win_zip_sha}  dozewall-windows-x86_64.zip",
+              f"{mac_dmg_sha}  DozeWall-macos-arm64.dmg",
+              f"{mac_zip_sha}  DozeWall-macos-arm64.zip",
+          ]
+          with open(os.path.join(dist, "SHA256SUMS.txt"), "w", encoding="utf-8", newline="\n") as f:
+              f.write("\n".join(checksum_lines) + "\n")
+
+          manifest = {
+              "version": app_version,
+              "tag": tag_name,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": f"DozeWall {tag_name}：正式新增 macOS Apple Silicon (M 系列芯片) 原生适配，提供约 3.1 MB 的 DozeWall.app / .dmg 安装包、VideoToolbox 零拷贝硬解视频壁纸、原生顶部菜单栏、免录屏权限遮挡休眠与钥匙串 WebDAV 同步，并与 Windows 版共享完整多设备同步与远程更新能力。",
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag_name}",
+              "windows_x86_64": {
+                  "installer_url": f"{release_base}/DozeWall-Setup-x86_64.exe",
+                  "installer_sha256": win_exe_sha,
+                  "installer_size_bytes": win_exe_size,
+                  "portable_url": f"{release_base}/dozewall-windows-x86_64.zip",
+                  "portable_sha256": win_zip_sha,
+                  "portable_size_bytes": win_zip_size,
+              },
+              "macos_aarch64": {
+                  "dmg_url": f"{release_base}/DozeWall-macos-arm64.dmg",
+                  "dmg_sha256": mac_dmg_sha,
+                  "dmg_size_bytes": mac_dmg_size,
+                  "app_zip_url": f"{release_base}/DozeWall-macos-arm64.zip",
+                  "app_zip_sha256": mac_zip_sha,
+                  "app_zip_size_bytes": mac_zip_size,
+              },
+          }
+          with open(os.path.join(dist, "latest.json"), "w", encoding="utf-8", newline="\n") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+
+          print("Generated unified SHA256SUMS.txt and latest.json for", tag_name)
+          PY
+
+      - name: Upload unified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: dozewall-release-all-platforms
+          path: dist/release/*
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/DozeWall-Setup-x86_64.exe
-            dist/dozewall-windows-x86_64.zip
-            dist/latest.json
-            dist/SHA256SUMS.txt
+            dist/release/DozeWall-Setup-x86_64.exe
+            dist/release/dozewall-windows-x86_64.zip
+            dist/release/DozeWall-macos-arm64.dmg
+            dist/release/DozeWall-macos-arm64.zip
+            dist/release/latest.json
+            dist/release/SHA256SUMS.txt
           generate_release_notes: true

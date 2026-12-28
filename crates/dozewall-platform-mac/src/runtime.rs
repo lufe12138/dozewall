@@ -93,6 +93,65 @@ impl SingleInstanceGuard {
     }
 }
 
+/// 为 `dozewall-ui`（WKWebView 管理窗口）安装标准 macOS 应用与编辑菜单，
+/// 确保输入框内的 `Cmd+C / Cmd+V / Cmd+X / Cmd+A / Cmd+Z` 与窗口 `Cmd+W / Cmd+Q` 快捷键原生生效。
+pub fn install_ui_standard_menu() {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::{MainThreadMarker, sel};
+        use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem};
+        use objc2_foundation::NSString;
+
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let main_menu = NSMenu::new(mtm);
+
+        // 1. 应用菜单（DozeWall -> 退出）
+        let app_menu_item = NSMenuItem::new(mtm);
+        let app_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("DozeWall"));
+        let quit_item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &NSString::from_str("退出 DozeWall 管理中心"),
+                Some(sel!(terminate:)),
+                &NSString::from_str("q"),
+            )
+        };
+        app_menu.addItem(&quit_item);
+        app_menu_item.setSubmenu(Some(&app_menu));
+        main_menu.addItem(&app_menu_item);
+
+        // 2. 编辑菜单（撤销/剪切/复制/粘贴/全选 -> 让 WKWebView 输入框支持 Cmd+C/V/A）
+        let edit_menu_item = NSMenuItem::new(mtm);
+        let edit_menu = NSMenu::initWithTitle(mtm.alloc(), &NSString::from_str("编辑"));
+        let entries: [(&str, objc2::runtime::Sel, &str); 6] = [
+            ("撤销", sel!(undo:), "z"),
+            ("剪切", sel!(cut:), "x"),
+            ("复制", sel!(copy:), "c"),
+            ("粘贴", sel!(paste:), "v"),
+            ("全选", sel!(selectAll:), "a"),
+            ("关闭窗口", sel!(performClose:), "w"),
+        ];
+        for (title, action, key) in entries {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    mtm.alloc(),
+                    &NSString::from_str(title),
+                    Some(action),
+                    &NSString::from_str(key),
+                )
+            };
+            edit_menu.addItem(&item);
+        }
+        edit_menu_item.setSubmenu(Some(&edit_menu));
+        main_menu.addItem(&edit_menu_item);
+
+        app.setMainMenu(Some(&main_menu));
+    }
+}
+
 /// 兼容 Windows 端接口的空实现（macOS 终端原生直接附着输出）。
 pub fn try_attach_parent_console() {}
 

@@ -9,7 +9,7 @@ pub use dozewall_platform_mac::credentials::{
 #[cfg(target_os = "macos")]
 pub use dozewall_platform_mac::ipc_sock::send_ipc_command;
 #[cfg(target_os = "macos")]
-pub use dozewall_platform_mac::runtime::spawn_sibling_executable;
+pub use dozewall_platform_mac::runtime::{install_ui_standard_menu, spawn_sibling_executable};
 
 #[cfg(not(target_os = "macos"))]
 pub use dozewall_platform_win::autostart::{is_autostart_enabled, set_autostart_enabled};
@@ -21,3 +21,6 @@ pub use dozewall_platform_win::credentials::{
 pub use dozewall_platform_win::ipc_pipe::send_ipc_command;
 #[cfg(not(target_os = "macos"))]
 pub use dozewall_platform_win::runtime::spawn_sibling_executable;
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_ui_standard_menu() {}

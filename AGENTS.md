@@ -43,14 +43,15 @@
 ## 2. 仓库模块边界与依赖方向
 
 ```text
-apps/dozewalld            ──► dozewall-core, dozewall-platform-win          （零网络、零 WebView）
-apps/dozewall-ui          ──► dozewall-core, dozewall-platform-win,         （按需启动、关窗即退）
+apps/dozewalld            ──► dozewall-core + dozewall-platform-win / dozewall-platform-mac（零网络、零 WebView）
+apps/dozewall-ui          ──► dozewall-core + 平台适配 crate +                              （按需启动、关窗即退）
                               dozewall-sources, dozewall-sync, dozewall-updater
 crates/dozewall-core      ──► 纯跨平台模型/调度/配置/IPC（零平台 API、零网络）
 crates/dozewall-platform-win ──► dozewall-core + Win32 / D3D11 / WIC / MF / 凭据库
+crates/dozewall-platform-mac ──► dozewall-core + AppKit / CoreGraphics / AVFoundation / 钥匙串 / LaunchAgents
 crates/dozewall-sources   ──► 壁纸源 Trait + 必应 UHD / Wallhaven / JSON 源 + 流式下载器
 crates/dozewall-sync      ──► dozewall-core + SHA-256 去重 WebDAV 同步引擎
-crates/dozewall-updater   ──► SHA-256 强校验远程更新引擎
+crates/dozewall-updater   ──► SHA-256 强校验跨平台远程更新引擎（Windows .exe + macOS .dmg）
 ```
 
 - **新增前端界面代码**：位于 `apps/dozewall-ui/ui/`（纯原生 `index.html` / `styles.css` / `app.js`，零 Node 构建步骤，通过 `include_str!` 编译进单文件二进制）。
@@ -98,4 +99,4 @@ head -c 3 installer/dozewall.iss | xxd
 1. 同步更新根 `Cargo.toml` 的 `workspace.package.version` 与 `.github/workflows/release.yml` 中的 `latest.json` `notes` 文案；
 2. 运行 `cargo test --workspace` 同步 `Cargo.lock`，再执行完整验证清单；
 3. 提交 `main` 并打带注释的语义化标签 `vX.Y.Z`（如 `git tag -a v0.6.4 -m "..."`）推送触发 GitHub Actions；
-4. 等待 Actions 构建全绿后，核验 GitHub Release 资产（`DozeWall-Setup-x86_64.exe`、`dozewall-windows-x86_64.zip`、`latest.json`、`SHA256SUMS.txt`）与线上 `latest.json` 版本号无误后再通知用户升级。
+4. 等待 Actions 构建全绿后，核验 GitHub Release 双平台资产（`DozeWall-Setup-x86_64.exe`、`dozewall-windows-x86_64.zip`、`DozeWall-macos-arm64.dmg`、`DozeWall-macos-arm64.zip`、`latest.json`、`SHA256SUMS.txt`）与线上 `latest.json` 版本号无误后再通知用户升级。

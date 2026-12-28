@@ -78,6 +78,7 @@ impl UiAppState {
 #[derive(Debug, Serialize)]
 struct BootstrapPayload {
     version: &'static str,
+    platform: &'static str,
     is_installed_mode: bool,
     default_manifest_url: &'static str,
     config: AppConfig,
@@ -201,6 +202,7 @@ fn dispatch_action(
                 req.id,
                 BootstrapPayload {
                     version: env!("CARGO_PKG_VERSION"),
+                    platform: std::env::consts::OS,
                     is_installed_mode: detect_is_installed_mode(),
                     default_manifest_url: DEFAULT_UPDATE_MANIFEST_URL,
                     config: cfg,
