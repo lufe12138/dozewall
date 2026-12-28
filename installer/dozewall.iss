@@ -50,6 +50,7 @@ Name: "autostart"; Description: "登录 Windows 时静默自启后台守护（�
 Source: "{#DistDir}\dozewalld.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\dozewall-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#DistDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#DistDir}\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]

@@ -365,8 +365,11 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .mon-chip.active { background: var(--accent-soft); border-color: var(--accent); }
 .mon-chip.active .mon-sub { color: var(--text-secondary); }
 .mon-thumb {
-  width: 40px; height: 23px; border-radius: 4px; object-fit: cover;
+  width: 40px; height: 23px; border-radius: 4px;
   background: #14161B; flex-shrink: 0; overflow: hidden;
+}
+.mon-thumb img, .mon-thumb video {
+  width: 100%; height: 100%; object-fit: cover; display: block;
 }
 .mon-meta { display: flex; flex-direction: column; text-align: left; }
 .mon-name { font-size: 12.5px; font-weight: 500; line-height: 1.25; }
