@@ -182,7 +182,7 @@ DozeWall 提供**高亮纯白 / 沉静深色 / 跟随系统**与 **6 种强调�
 - `apps/dozewalld`：纯原生极简后台守护进程（~1.7 MB，零网络依赖）
 - `apps/dozewall-ui`：按需启动、关窗即退的现代桌面管理中心
 
-深入设计文档：[架构设计蓝图 (ARCHITECTURE.md)](docs/ARCHITECTURE.md) · [架构评审与验收标准 (ARCHITECTURE_REVIEW.md)](docs/ARCHITECTURE_REVIEW.md)
+深入设计文档：[工程协作总约 (AGENTS.md)](AGENTS.md) · [架构设计蓝图 (ARCHITECTURE.md)](docs/ARCHITECTURE.md) · [历史决策与排坑录 (DECISIONS.md)](docs/DECISIONS.md) · [代码与界面规范 (CODING_STANDARDS.md)](docs/CODING_STANDARDS.md) · [早期架构评审 (ARCHITECTURE_REVIEW.md)](docs/ARCHITECTURE_REVIEW.md)
 
 ### 开发进度
 

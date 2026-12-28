@@ -1,118 +1,120 @@
-# DozeWall 架构设计蓝图
+# DozeWall 架构设计蓝图（v0.6.4 生产基线）
 
-参阅 [2026-12-26 架构评审与改进建议](ARCHITECTURE_REVIEW.md)，了解评审发现的问题、验收标准及分阶段落地要求。本蓝图已根据评审意见同步更新至 **MVP 1.1 架构基线**。
+> 相关工程文档：
+> - 项目开发红线与协作总约：[AGENTS.md](../AGENTS.md)
+> - 历史架构决策与实机排坑录：[docs/DECISIONS.md](DECISIONS.md)
+> - 代码编写与前端界面规范：[docs/CODING_STANDARDS.md](CODING_STANDARDS.md)
+> - 早期架构评审基线（2026-12-26 历史档案）：[docs/ARCHITECTURE_REVIEW.md](ARCHITECTURE_REVIEW.md)
 
-> **核心目标与分层内存预算**：用 Rust 打造一款支持 Windows 与 macOS（现阶段聚焦 Windows）的静态图片与动态视频壁纸软件。
-> - **后台守护程序空载与单屏 1080p 基线**：控制在 **15～30 MiB** 以内；
-> - **多屏高分屏预算（按物理像素线性核算）**：静态壁纸每块屏幕仅保留一张与屏幕物理像素等大的 32 位画面缓冲（原图解码缩放后即刻释放，例如单屏 1080p 为 `7.91 MiB`、单屏 4K 为 `31.64 MiB`、双屏 4K 合计 `63.28 MiB`）；
-> - **遮挡与游戏零打扰**：被普通最大化窗口遮挡时 **CPU / GPU 解码占用降至近 0%**；运行全屏游戏或锁屏时**彻底释放画面缓冲并销毁承载窗口**。
-
----
-
-## 一、从成熟壁纸软件汲取的架构经验与避坑结论
-
-| 参考软件 | 核心架构特点 | 值得吸收的优点 | 必须避开的缺陷 |
-| :--- | :--- | :--- | :--- |
-| **Wallpaper Engine**（Windows 商业标杆） | 控制界面（`ui32.exe`）与壁纸播放后台（`wallpaper64.exe`）**拆成两个独立程序** | 关闭选壁纸窗口后，界面程序彻底退出，后台零界面内存包袱 | 闭源且深度绑定 Windows，未考虑跨平台抽象 |
-| **Lively Wallpaper**（Windows 开源标杆） | 主程序常驻 `.NET / WinUI` 界面框架 + 独立子进程调用 `mpv` 或浏览器内核播放 | 成熟的 **Windows 11 24H2 桌面图层兼容**与**分屏网格遮挡暂停算法** | 主界面常驻后台 + 外挂通用播放器，常态总内存高达 **300～350 MB** |
-| **Plash / Aerial**（macOS 动态壁纸代表） | 利用 macOS 桌面级窗口（`kCGDesktopWindowLevel`）+ 系统原生 `AVFoundation` 硬件播放 | 直接复用系统自带芯片解码视频，极度省电、安装包极小 | 仅面向 macOS，网页模式下同样存在浏览器内存膨胀问题 |
-
-### 核心架构决策
-
-1. **前后台彻底分家（双进程隔离）**
-   - **后台守护程序（`dozewalld`）**：开机自启，不加载任何图形界面框架，只保留屏幕右下角系统托盘图标与壁纸播放调度器。
-   - **管理界面程序（`dozewall-ui`）**：平时**完全不运行**（占用为 `0 MB`）。仅当用户点击托盘“更换壁纸 / 设置”时按需拉起；关闭窗口的瞬间**直接退出进程**。
-2. **第一阶段严控壁纸格式，拒绝内置浏览器内核**
-   - 只支持 **静态图片** 与 **视频动态壁纸（MP4 等主流硬解格式）**，从根源上砍掉内置浏览器所需的 150～300 MB 基础内存开销。
-3. **跨平台“上层统一指挥，底层各用系统原生硬解”**
-   - 不打包 50～80 MB 的第三方解码库（如 FFmpeg / libmpv），底层直接调用操作系统自带的显卡硬件媒体引擎：
-     - **Windows（当前阶段）**：静态图采用内置 `WIC` 流式高清缩放；动态视频采用 `IMFMediaEngine` + `DirectComposition`。
-     - **macOS（未来扩展）**：`AVFoundation (AVQueuePlayer + AVPlayerLooper)` + `CoreAnimation / Metal`。
+DozeWall 是用纯 Rust（Edition 2024）打造的轻量、极低占用静态与动态壁纸引擎（现阶段聚焦 Windows 10/11，macOS 架构接口已预留）。核心设计理念是**“三进程按需隔离 + 后台零网络零 WebView + 系统原生硬件直出”**。
 
 ---
 
-## 二、整体分层与职责边界
+## 一、三进程运行时架构与内存预算
+
+DozeWall 在运行时拆分为三个职责严格隔离的进程形态，确保用户关闭界面后日常占用接近于零：
 
 ```mermaid
 flowchart TD
-    UI["apps/dozewall-ui<br/>按需运行的管理界面（关窗即退，常态 0 MB）"] <-->|"本地进程通信"| Daemon
+    UI["apps/dozewall-ui (dozewall-ui.exe)\n系统原生 WebView2 管理中心\n按需启动，关闭窗口即彻底退出 (0 MB)"]
+    Net["联网业务模块 (仅链接至 dozewall-ui)\ndozewall-sources / dozewall-sync / dozewall-updater"]
+    Daemon["apps/dozewalld (dozewalld.exe)\n常驻后台守护进程 (~1.7 MiB PWS)\n零网络 / 零 WebView / 纯 Win32 托盘"]
+    Worker["dozewalld.exe --video-worker\n受 Windows Job Object 托管的独立解码子进程\nD3D11 零拷贝硬解，深度休眠即退出 (显存 0.0 MiB)"]
 
-    subgraph Daemon["常驻后台进程 apps/dozewalld"]
-        Events["系统消息循环与命令入口<br/>区分 TaskbarCreated 与 WM_DISPLAYCHANGE"]
-        subgraph Core["跨平台核心层 crates/dozewall-core"]
-            Coordinator["WallpaperCoordinator<br/>单屏故障隔离 / 退避重试调度器"]
-            Slots["ScreenSlot 三类状态模型<br/>用户配置 / 目标运行态 / 实际资源态"]
-            Layout["缩放与居中裁剪几何计算"]
-            Coordinator --> Slots
-            Coordinator --> Layout
-        end
-        subgraph Win["Windows 适配层 crates/dozewall-platform-win"]
-            Host["WinDesktopLayerHost<br/>CCD 硬件屏幕身份 + 24H2 双模式单屏挂载/销毁"]
-            Renderer["WinMediaRenderer<br/>WIC 原生缩放（阶段一）/ MediaEngine 硬解（阶段二）"]
-            Probe["WinEnvironmentProbe<br/>分屏网格遮挡 + 电源与锁屏探测"]
-        end
-        Events --> Coordinator
-        Coordinator --> Host
-        Coordinator --> Renderer
-        Coordinator --> Probe
-    end
+    UI --> Net
+    UI <-->|"Windows 命名管道 \\.\pipe\dozewalld-v1 (JSON 行协议)"| Daemon
+    Daemon <-->|"匿名管道控制流 + Job Object 强绑定"| Worker
 ```
 
-### 关键架构不变量（MVP 1.1 强化）
+### 实测资源基线（RTX 4060 Ti · `2560×1440` · `3830×1900` 4K 动态视频）
 
-1. **稳定硬件设备身份与展示编号严格分离**
-   - **稳定设备身份（`DisplayId`）**：Windows 端通过 `QueryDisplayConfig` 提取物理显示器的硬件设备路径（`monitorDevicePath`），后台用它绑定每块屏幕的壁纸配置。切换主副屏、左右调换坐标、甚至拔掉扩展坞离线再插回，壁纸始终跟随物理设备且绝不被其他屏幕错位继承；若虚拟屏幕缺失唯一硬件路径，标记 `identity_reliable = false` 提示用户重新确认，绝不按顺序盲猜。
-   - **展示编号（`display_index`）**：按主屏优先与物理坐标生成的 `1, 2, ...` 易读序号，仅供命令行 `--display <编号>` 与界面展示。
-2. **每屏三类分离状态模型与操作原子一致性**
-   - 每块屏幕独立记录：**用户配置（`desired_wallpaper`）**、**目标运行状态（`target_state`）**、**实际显示画面（`active_wallpaper`）与实际资源状态（`resource_state`: `Released` / `Loading { request_id }` / `Ready` / `Failed`）**。
-   - 更换壁纸前先做无副作用环境检查；锁屏或全屏游戏休眠期间更换壁纸只记录待应用配置，**绝不触发无效解码**；新画面准备失败时保留旧画面不闪黑；清除壁纸必须在底层资源释放与单屏窗口销毁均成功后才删除配置记录。
-3. **单屏故障隔离、桌面事件区分与有限次退避重试**
-   - 严格区分 **资源管理器重启（`TaskbarCreated` -> 全量重建窗口）** 与 **屏幕布局变化（`WM_DISPLAYCHANGE` -> 保留仍有效且分辨率未变的窗口，仅挪动坐标而不重复解码）**。
-   - 一块屏幕恢复失败绝不中断后续屏幕的恢复；对失败屏幕按指数退避（冷却 `1 -> 2 -> 4` 轮）延迟重试，达到 `3` 次上限后自动停止重试，杜绝损坏文件死循环消耗 CPU。
+| 运行状态 | `dozewalld` 主守护专用工作集 | `video-worker` 子进程内存 | 显卡专用 / 共享显存 | `dozewall-ui` 管理界面 |
+| :--- | :---: | :---: | :---: | :---: |
+| **深度休眠（全屏游戏 / 锁屏）** | **1.7 MiB** | 已退出（0） | **0.0 / 0.0 MiB** | **0 MB（已退出）** |
+| **4K 动态壁纸播放中（静音 D3D11 直出）** | **1.7 MiB** | 137.6 MiB（CPU ~0.3%） | 187.7 / 34.7 MiB | **0 MB（关窗即退）** |
+| **单屏被普通窗口遮挡 ≥ 95%** | **1.7 MiB** | 冻结解码保帧（CPU ≈ 0%） | 保帧待命 | **0 MB（关窗即退）** |
+| **静态图片壁纸（WIC 原生缩放）** | ~14 MiB（含 2K 位图） | 不启动（0） | **0.0 MiB** | **0 MB（关窗即退）** |
 
 ---
 
-## 三、桌面图层挂载与窗口生命周期规范
-
-### 1. Windows 10/11 与 24H2 双模式自动兼容
+## 二、7 个 Workspace Crate 的职责与依赖边界
 
 ```mermaid
 flowchart LR
-    Start["向 Progman 发送 0x052C<br/>唤醒桌面工作层"] --> Check{"Progman 携带 WS_EX_NOREDIRECTIONBITMAP<br/>或内部同时含 SHELLDLL_DefView 与子级 WorkerW？"}
-    Check -->|"是（Windows 11 24H2+）"| ModeNew["新分层架构模式：<br/>携带应用清单启用分层子窗口（WS_CHILD | WS_EX_LAYERED）<br/>挂载至 Progman 并排在 SHELLDLL_DefView 正下方"]
-    Check -->|"否（Windows 10 / Win11 23H2）"| ModeOld["传统架构模式：<br/>定位桌面图标层背后的独立顶层 WorkerW<br/>直接创建为其 WS_CHILD 子窗口"]
+    Core["crates/dozewall-core\n跨平台模型 / 调度 / 布局 / IPC / 配置"]
+    Win["crates/dozewall-platform-win\n桌面挂载 / D3D11 / WIC / 探针 / 托盘 / 凭据"]
+    Sources["crates/dozewall-sources\n壁纸源插件 / 必应 4K / Wallhaven / JSON / 下载器"]
+    Sync["crates/dozewall-sync\nSHA-256 增量去重 WebDAV 同步引擎"]
+    Updater["crates/dozewall-updater\nSHA-256 强校验按需远程更新"]
+    Daemon["apps/dozewalld\n常驻守护 + 视频解码子进程入口"]
+    UI["apps/dozewall-ui\n按需管理中心 + 原生 WebView2 宿主"]
+
+    Win --> Core
+    Sync --> Core
+    Daemon --> Core
+    Daemon --> Win
+    UI --> Core
+    UI --> Win
+    UI --> Sources
+    UI --> Sync
+    UI --> Updater
 ```
 
-### 2. 单屏窗口与资源生命周期矩阵（杜绝黑框遮挡系统底图）
-
-| 操作或状态 | 图片或视频资源 | 桌面夹层承载窗口 | 用户配置记录 |
-| :--- | :--- | :--- | :--- |
-| **`Playing`（正常播放）** | 硬件解码正常推进 | 保留并显示 | 保留 |
-| **`PausedKeepFrame`（暂停保帧 / 静态图常驻）** | 暂停播放时钟，保留当前画面帧 | 保留并显示 | 保留 |
-| **`SuspendedZeroVram`（深度休眠：全屏游戏 / 锁屏）** | 彻底释放位图、解码缓冲与显卡纹理 | **销毁该屏承载窗口，露出系统底图** | 保留（唤醒后自动重建） |
-| **`ClearWallpaper`（清除单屏壁纸）** | 释放该屏资源 | **销毁该屏承载窗口，局部刷回系统底图** | 成功后移除对应分配 |
-| **`ShutdownDaemon`（退出后台）** | 逐屏释放全部资源 | **销毁全部承载窗口，全局刷回系统底图** | 保留持久化偏好 |
+| 模块路径 | 核心职责 | 严禁越界事项 |
+| :--- | :--- | :--- |
+| `crates/dozewall-core` | 硬件屏幕身份 `DisplayId`、三级节能调度 `WallpaperCoordinator`、`ScreenSlot` 状态机、缩放裁切几何计算、`AppConfig` 原子落盘、本地 IPC 协议定义 | 严禁依赖 Win32/Cocoa/HTTP/UI 任何平台或网络库 |
+| `crates/dozewall-platform-win` | Windows 10/11 & 24H2+ 桌面挂载、WIC 静态图、D3D11 零拷贝视频子进程、分屏网格遮挡/全屏游戏探测、纯 Win32 高分屏托盘菜单、命名管道通信、开机自启与系统凭据管理器 | 严禁引入浏览器内核或网络下载逻辑 |
+| `crates/dozewall-sources` | `WallpaperSourceAdapter` 插件抽象、内置必应每日 4K、Wallhaven 精选、自定义公开 JSON 清单源、安全流式下载器 | 严禁逆向加密反爬站点；必须通过系统根证书库与代理联网 |
+| `crates/dozewall-sync` | 兼容坚果云/Alist/Nextcloud/NAS 的 WebDAV 传输层、SHA-256 流式指纹去重、双向/上传/下载/防抖自动推送合并引擎 | 严禁持久化或打印密码；严禁跟随自动 HTTP 重定向 |
+| `crates/dozewall-updater` | 拉取 `latest.json` 清单、语义化版本比对、流式下载安装器并强制 SHA-256 恒定时间比对、拉起 `/SILENT` 或向导安装 | 仅允许 HTTPS 更新源；仅由 UI 按需调用 |
+| `apps/dozewalld` | 极简后台守护主循环、托盘事件、命名管道服务端、定时轮播、以及 `--video-worker` 子进程入口 | 严禁链接任何网络或 WebView 依赖 |
+| `apps/dozewall-ui` | `tao + wry` 原生窗口宿主、安全本地媒体白名单流（支持 HTTP Range 视频首帧）、壁纸目录跨盘迁移、内置 `index.html/styles.css/app.js` 零构建前端 | 关闭窗口必须退出进程，不得驻留托盘 |
 
 ---
 
-## 四、未来无缝扩展 macOS 的映射对照表
+## 三、核心架构不变量与关键子系统
 
-| 核心标准接口 | Windows 实现（`dozewall-platform-win`） | 未来 macOS 实现（`dozewall-platform-mac`） |
-| :--- | :--- | :--- |
-| **硬件设备身份（`DisplayId`）** | `QueryDisplayConfig` `monitorDevicePath` | `CGDisplayCreateUUIDFromDisplayID` 硬件 UUID |
-| **`DesktopLayerHost`** | `Progman` / `WorkerW` 双模式单屏子窗口挂载与销毁 | 无边框 `NSWindow`（`kCGDesktopWindowLevel`，`canJoinAllSpaces \| stationary`） |
-| **`WallpaperRenderer`** | `WIC`（图片）/ `IMFMediaEngine` + `DirectComposition`（视频） | `NSImage` / `AVQueuePlayer` + `AVPlayerLooper` + `AVPlayerLayer` |
-| **`EnvironmentProbe`** | `EnumWindows` 分屏网格覆盖率 + 窗口位置覆盖判定 + 电源/锁屏状态 | `CGWindowListCopyWindowInfo` 分屏遮挡计算 + `isLowPowerModeEnabled` |
-| **前后台本地通信** | Windows 命名管道（Named Pipe） | Unix 域套接字（Unix Domain Socket） |
+### 1. 稳定硬件屏幕身份与展示编号分离
+- **持久化身份 `DisplayId`**：Windows 端通过 `QueryDisplayConfig` 提取物理显示器的 `monitorDevicePath`，作为 `AppConfig.displays` 的主键。调换主副屏、改变排列坐标、拔插扩展坞离线后重连，壁纸始终跟随物理设备且不被其他屏幕错位继承。
+- **展示编号 `display_index`**：按主屏优先和物理坐标生成的 `1, 2, ...` 友好序号，仅供界面展示与命令行 `--display` 使用。
+
+### 2. 每屏三类状态模型与单屏故障隔离
+- 每块屏幕独立维护：**用户期望配置（`desired_wallpaper`）**、**目标节能态（`target_state`：`Playing` / `PausedKeepFrame` / `SuspendedZeroVram`）**、**实际资源态（`resource_state`：`Released` / `Loading` / `Ready` / `Failed`）**。
+- 严格区分 **Explorer 重启（`TaskbarCreated` → 全量重建窗口）** 与 **显示拓扑变更（`WM_DISPLAYCHANGE` → 保留仍有效的窗口仅调位置）**。
+- 单屏失败绝不阻断兄弟屏幕恢复；失败屏幕进入有限次指数退避（冷却 `1 → 2 → 4` 轮，上限 `3` 次），杜绝损坏素材引发死循环。
+
+### 3. Windows 桌面夹层挂载与单屏窗口生命周期
+- **双模式自动探测**（`desktop_host.rs`）：向 `Progman` 发送 `0x052C` 后，自动识别 Windows 11 24H2+ 新分层架构（携带 `dozewalld.exe.manifest` 启用分层子窗口挂入 `Progman` 且排在 `SHELLDLL_DefView` 正下方）或传统顶层 `WorkerW` 模式（Win10 / Win11 23H2）。
+- **杜绝黑框遮挡底图**：进入 `SuspendedZeroVram`（全屏游戏/锁屏）、单屏清除壁纸或退出后台时，必须释放该屏渲染资源并**销毁承载子窗口**，保证露出系统原生底图。
+
+### 4. 视频播放双引擎与子进程隔离
+- **静音动态壁纸（默认主路径）**：使用 D3D11 零拷贝直出（`d3d_video.rs`：`IMFSourceReader + ID3D11VideoProcessorBlt + DXGI SwapChain`），运行在 `video_worker.rs` 启动的独立 `dozewalld.exe --video-worker` 子进程内，实测比默认 MediaEngine 节省约 80% 共享显存且退出即由内核 100% 回收显存。
+- **有声视频回退路径**：当用户为某屏开启音量（`volume_percent > 0`）时，自动使用 `IMFMediaEngine + DirectComposition`（`mf_video.rs`）以支持硬件音画同步播放，同样受独立子进程隔离保护。
+
+### 5. 原生高分屏托盘菜单（`tray_menu.rs`）
+- 纯 Win32 离屏 DIB 渲染 + 距离场（SDF）抗锯齿圆角阴影 + Per-Monitor V2 HiDPI 缩放，点击托盘即时创建、失焦或点击菜单项立即销毁，零常驻负担；实时同步 `config.ui` 的明亮/深色外观与 6 种强调色。
+
+### 6. 存储分离、凭据安全与 WebDAV 多设备同步
+- **目录职责分离**：用户下载/导入/同步的壁纸正文存放在可自定义位置的 `wallpapers/` 目录（支持在 UI 中一键更换目录并自动跨盘迁移，实时更新 `local_library` 与 `displays` 路径）；缩略图封面与临时下载缓存独立留在 `%APPDATA%\DozeWall\cache\`，不参与云端同步。
+- **零明文密码**：WebDAV 密码只保存在操作系统凭据管理器（Windows Credential Manager，目标名 `DozeWall:WebDAV`；macOS 预留 Keychain），`config.json` 与云端 `dozewall-sync.json` 永不存储密码。
+- **同步策略矩阵**：
+  - 手动三大操作：**双向同步（`bidirectional`）**、**上传到云端（`push_only`）**、**从云端下载（`pull_only`）**；
+  - 界面期按需自动同步（可独立开关，关窗即停）：**打开管理界面自动双向同步（10 分钟冷却）** 与 **本机改动后 5 秒防抖自动增量上传（`auto_push`，保留本机最新设置并与云端壁纸/源清单并集融合）**。
+
+### 7. 远程更新与 Windows 安装交付
+- **安装器**：Inno Setup 6（`installer/dozewall.iss`，保留 UTF-8 BOM）免管理员权限安装到当前用户目录。
+- **安全更新**：`dozewall-updater` 打开管理中心时最多每 24 小时按需检查一次 `latest.json`（支持自定义镜像地址），下载安装包后先流式核验 SHA-256，校验通过后优雅关闭 `dozewalld` 并拉起 `/SILENT` 覆盖安装，安装完成后自动重开 `dozewall-ui.exe`（`/VERYSILENT` 保持无头）。
 
 ---
 
-## 五、分阶段落地路线图
+## 四、未来扩展 macOS 平台映射表
 
-| 阶段 | 重点工作 | 验收标志 |
+| 核心接口 / 能力 | Windows 实现（已落地） | macOS 规划实现（`dozewall-platform-mac`） |
 | :--- | :--- | :--- |
-| **MVP 1.1（已完成代码落地）** | 稳定硬件屏幕身份、单屏窗口销毁、单屏独立恢复与退避重试、三类状态一致性 | 全部 P0 正常与故障模拟单元测试通过，Windows 与 macOS 目标零警告 |
-| **MVP 1.2（下一步：真机实测）** | Windows 真机兼容与静态内存基线测量 | 真机验证 24H2/旧版挂载、主副屏切换、资源管理器重启、单屏清除恢复底图，记录各分辨率真实内存 |
-| **MVP 2** | 原生视频硬件播放、异步加载状态流转（`Loading -> Ready/Failed`）、显存释放 | 验证换片去重、损坏视频报错、无缝循环、音量控制、游戏深度休眠归还显存 |
-| **MVP 3** | 分屏网格遮挡检测、按屏幕位置判定全屏游戏、电池省电与系统托盘菜单 | 验证主屏全屏游戏时可见副屏继续播放、锁屏解锁恢复及托盘退出 |
-| **MVP 4** | 配置持久化、本地命名管道通信与按需启动的管理窗口 | 重启恢复分配，界面如实展示实际状态与错误原因，关闭窗口进程即刻退出 |
+| 稳定屏幕身份 `DisplayId` | `QueryDisplayConfig` `monitorDevicePath` | `CGDisplayCreateUUIDFromDisplayID` |
+| 桌面图层挂载 `DesktopLayerHost` | `Progman` / `WorkerW` 24H2 双模式 | 无边框 `NSWindow`（`kCGDesktopWindowLevel`，`canJoinAllSpaces \| stationary`） |
+| 视频/静态渲染 `WallpaperRenderer` | WIC / D3D11 零拷贝隔离解码子进程 | `NSImage` / `AVQueuePlayer + AVPlayerLooper + Metal` |
+| 遮挡与休眠探测 `EnvironmentProbe` | `EnumWindows` 分屏网格 + 全屏游戏 + 节电/锁屏 | `CGWindowListCopyWindowInfo` + `NSProcessInfo.isLowPowerModeEnabled` |
+| 本地进程通信 | Windows Named Pipe（`\\.\pipe\dozewalld-v1`） | Unix Domain Socket（`$TMPDIR/dozewalld-v1.sock`） |
+| 系统凭据存储 | Windows Credential Manager (`CredWriteW` / `CredReadW`) | macOS Keychain (`SecItemAdd` / `SecItemCopyMatching`) |
+| 托盘与自启 | 纯 Win32 托盘浮窗 + `HKCU\...\Run` | `NSStatusItem` + `SMAppService` |
