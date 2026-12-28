@@ -7,6 +7,7 @@
 //! - `runtime`：高分屏物理像素感知、COM / Media Foundation 守卫、零轮询系统消息循环与异步媒体通知唤醒。
 
 pub mod autostart;
+pub mod credentials;
 mod d3d_video;
 pub mod desktop_host;
 pub mod environment_probe;

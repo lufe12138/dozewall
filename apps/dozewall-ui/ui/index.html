@@ -68,6 +68,12 @@
           </span>
           <span>定时轮播</span>
         </button>
+        <button class="nav-item" data-view="ext-sync" id="nav-ext-sync" style="display:none;">
+          <span class="nav-icon ic-teal" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>
+          </span>
+          <span>云端同步</span>
+        </button>
       </div>
 
       <div class="nav-group">
@@ -331,6 +337,105 @@
             </div>
           </section>
 
+          <!-- DYNAMIC EXT VIEW: WebDAV 云端同步 -->
+          <section class="view-section settings-col" id="view-ext-sync" aria-label="WebDAV 多设备同步">
+            <div class="group-heading"><span>多设备同步状态（WebDAV · 关窗零后台联网）</span></div>
+            <div class="plate">
+              <div class="sync-hero-card">
+                <div class="sync-hero-top">
+                  <div class="row-text">
+                    <div class="row-title">
+                      <span id="sync-status-title">尚未配置或尚未同步</span>
+                      <span class="inline-pill ok" id="sync-cred-pill" style="display:none;">密码已加密存入系统凭据库</span>
+                    </div>
+                    <div class="row-desc tabular" id="sync-status-desc">支持坚果云、Alist、Nextcloud、群晖/威联通 NAS；壁纸按 SHA-256 指纹去重增量同步</div>
+                  </div>
+                  <div class="sync-hero-actions">
+                    <button class="btn btn-primary" id="sync-bidirectional-btn">立即双向同步</button>
+                    <button class="btn btn-soft" id="sync-push-btn">仅上传</button>
+                    <button class="btn btn-soft" id="sync-pull-btn">仅拉取</button>
+                  </div>
+                </div>
+                <div class="update-progress-wrap" id="sync-progress-wrap">
+                  <div class="update-progress-track"><div class="update-progress-fill" id="sync-progress-fill"></div></div>
+                  <div class="update-progress-meta">
+                    <span id="sync-progress-detail">准备同步...</span>
+                    <span class="tabular" id="sync-progress-pct">0%</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="group-heading"><span>WebDAV 服务器连接</span></div>
+            <div class="plate">
+              <div class="sync-form-grid">
+                <div class="sync-field full">
+                  <label for="sync-endpoint-input"><span>WebDAV 同步文件夹地址</span><span style="color:var(--text-tertiary);">如 https://dav.jianguoyun.com/dav/DozeWall/</span></label>
+                  <input class="text-input" id="sync-endpoint-input" type="url" placeholder="https://dav.jianguoyun.com/dav/DozeWall/" />
+                </div>
+                <div class="sync-field">
+                  <label for="sync-user-input"><span>用户名 / 账号邮箱</span></label>
+                  <input class="text-input" id="sync-user-input" type="text" placeholder="your-account@example.com" autocomplete="username" />
+                </div>
+                <div class="sync-field">
+                  <label for="sync-pass-input"><span>应用专用密码</span><span id="sync-pass-hint" style="color:var(--text-tertiary);">仅存系统凭据库，绝不写配置文件</span></label>
+                  <input class="text-input" id="sync-pass-input" type="password" placeholder="输入密码（已保存时留空保持不变）" autocomplete="current-password" />
+                </div>
+              </div>
+              <div class="sync-form-foot">
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <button class="btn" id="sync-test-btn">测试连接</button>
+                  <button class="btn btn-ghost" id="sync-clear-pwd-btn" style="display:none;color:var(--red);">清除已存密码</button>
+                </div>
+                <button class="btn btn-primary" id="sync-save-btn">保存服务器配置</button>
+              </div>
+            </div>
+
+            <div class="group-heading"><span>同步内容与流量保护</span></div>
+            <div class="plate">
+              <div class="plate-row">
+                <div class="row-text">
+                  <div class="row-title">同步外观、省电与扩展偏好</div>
+                  <div class="row-desc">包含明亮/深色外观、强调色、托盘偏好、游戏释放显存策略与定时轮播设置</div>
+                </div>
+                <label class="switch"><input type="checkbox" checked id="sync-opt-settings" /><span class="slider"></span></label>
+              </div>
+              <div class="plate-row">
+                <div class="row-text">
+                  <div class="row-title">同步动态壁纸源订阅</div>
+                  <div class="row-desc">按源标识自动并集合并，保留你在不同设备上添加的自定义 JSON 动态源</div>
+                </div>
+                <label class="switch"><input type="checkbox" checked id="sync-opt-sources" /><span class="slider"></span></label>
+              </div>
+              <div class="plate-row">
+                <div class="row-text">
+                  <div class="row-title">同步壁纸库与壁纸文件（增量去重）</div>
+                  <div class="row-desc">按 SHA-256 指纹仅传缺失文件，拉取后自动存入你自定义的「壁纸存储目录」</div>
+                </div>
+                <label class="switch"><input type="checkbox" checked id="sync-opt-wallpapers" /><span class="slider"></span></label>
+              </div>
+              <div class="plate-row">
+                <div class="row-text">
+                  <div class="row-title">单份壁纸同步体积上限</div>
+                  <div class="row-desc">跳过超限的大体积 4K 视频，防止刷爆坚果云等免费网盘月上传流量</div>
+                </div>
+                <div class="segmented" id="sync-max-mb-seg">
+                  <button class="seg-btn" data-maxmb="20">20 MB</button>
+                  <button class="seg-btn active" data-maxmb="50">50 MB</button>
+                  <button class="seg-btn" data-maxmb="200">200 MB</button>
+                  <button class="seg-btn" data-maxmb="0">不限</button>
+                </div>
+              </div>
+              <div class="plate-row">
+                <div class="row-text">
+                  <div class="row-title">拉取后自动应用云端主屏壁纸</div>
+                  <div class="row-desc">默认关闭以保留各台电脑独立桌面；开启后拉取完成时会自动切换本机主屏</div>
+                </div>
+                <label class="switch"><input type="checkbox" id="sync-opt-auto-apply" /><span class="slider"></span></label>
+              </div>
+            </div>
+          </section>
+
           <!-- VIEW 6: 通用与外观 -->
           <section class="view-section settings-col" id="view-general" aria-label="通用与外观">
             <div class="group-heading"><span>外观</span></div>
@@ -421,10 +526,31 @@
             <div class="plate">
               <div class="plate-row">
                 <div class="row-text">
+                  <div class="row-title">
+                    <span>壁纸存储目录</span>
+                    <span class="inline-pill" id="wp-dir-mode-pill">默认位置</span>
+                  </div>
+                  <div class="row-desc tabular" id="wallpapers-dir-desc">正在读取壁纸存储路径...</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                  <button class="btn btn-soft" id="open-wp-dir-btn">打开目录</button>
+                  <button class="btn" id="change-wp-dir-btn">更改位置</button>
+                  <button class="btn btn-ghost" id="reset-wp-dir-btn" style="display:none;">恢复默认</button>
+                </div>
+              </div>
+              <div class="plate-row">
+                <div class="row-text">
                   <div class="row-title">封面与预览缓存</div>
                   <div class="row-desc tabular" id="cache-desc">正在统计缓存大小...</div>
                 </div>
                 <button class="btn" id="clear-cache-btn">清理缓存</button>
+              </div>
+              <div class="plate-row">
+                <div class="row-text">
+                  <div class="row-title">多设备配置与壁纸同步（WebDAV）</div>
+                  <div class="row-desc" id="general-sync-desc">支持坚果云、Alist、Nextcloud 与自建 NAS，在多台电脑间同步设置和壁纸</div>
+                </div>
+                <button class="btn btn-soft" id="jump-open-sync-btn">配置同步</button>
               </div>
             </div>
 

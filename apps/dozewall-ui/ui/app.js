@@ -28,6 +28,14 @@
         percent: Number(ev.payload.percent || 0),
       };
       renderUpdateSection();
+    } else if (ev.event === "sync_progress" && ev.payload) {
+      state.syncRunning = true;
+      state.syncProgress = {
+        stage: ev.payload.stage || "syncing",
+        detail: ev.payload.detail || "正在同步...",
+        percent: Number(ev.payload.percent || 0),
+      };
+      renderSyncView();
     }
   };
 
@@ -46,14 +54,21 @@
   // ==================== Live Application State ====================
   const state = {
     activeView: "library",
-    version: "0.5.0",
+    version: "0.6.0",
     isInstalledMode: false,
     defaultManifestUrl: "",
     daemonOnline: false,
     diagnostics: null,
     config: null,
+    wallpapersDirDisplay: "",
+    wallpapersBytes: 0,
+    isCustomWallpapersDir: false,
     cacheBytes: 0,
     cacheDirDisplay: "",
+    hasSyncPassword: false,
+    syncRunning: false,
+    syncTesting: false,
+    syncProgress: null,
     selectedDisplayId: null,
     libraryFilter: "all",
     libraryQuery: "",
@@ -197,6 +212,7 @@
     power: "智能休眠",
     extensions: "壁纸源与扩展",
     "ext-playlist": "定时轮播",
+    "ext-sync": "云端同步",
     general: "通用与外观",
   };
 
@@ -622,6 +638,7 @@
         scale_mode: state.draftScale,
       });
       if (res?.config) state.config = res.config;
+      if (typeof res?.wallpapers_bytes === "number") state.wallpapersBytes = res.wallpapers_bytes;
       if (typeof res?.cache_bytes === "number") state.cacheBytes = res.cache_bytes;
       if (res?.diagnostics) state.diagnostics = res.diagnostics;
       showToast(`已下载入库${disp ? "并应用" : ""}「${item.title}」`);
@@ -867,7 +884,11 @@
 
     const ext = state.config?.extensions || {};
     $("#nav-ext-playlist").style.display = ext.playlist_enabled ? "flex" : "none";
+    $("#nav-ext-sync").style.display = ext.sync_enabled ? "flex" : "none";
     if (!ext.playlist_enabled && state.activeView === "ext-playlist") {
+      switchView("extensions");
+    }
+    if (!ext.sync_enabled && state.activeView === "ext-sync") {
       switchView("extensions");
     }
     $("#playlist-shuffle-toggle").checked = Boolean(ext.playlist_shuffle);
@@ -883,6 +904,12 @@
         ready: true,
       },
       {
+        key: "sync_enabled",
+        name: "多设备云端同步（WebDAV）",
+        desc: "连接坚果云、Alist、Nextcloud 或自建 NAS，增量同步配置、动态源与壁纸文件（密码仅存系统凭据库）",
+        ready: true,
+      },
+      {
         key: "hotkeys_enabled",
         name: "全局快捷键控制",
         desc: "规划扩展位：自定义组合键快速暂停壁纸、切换下一张或临时露出桌面",
@@ -892,12 +919,6 @@
         key: "daynight_enabled",
         name: "日出日落自动切换深浅壁纸",
         desc: "规划扩展位：跟随系统深浅外观或当地时间自动切换日间与夜间壁纸",
-        ready: false,
-      },
-      {
-        key: "sync_enabled",
-        name: "壁纸源与偏好备份同步",
-        desc: "规划扩展位：将自定义源地址与省电规则备份至同步盘或 WebDAV",
         ready: false,
       },
     ];
@@ -951,9 +972,80 @@
           "右键托盘可快速暂停、查看资源占用、打开本界面或退出恢复原桌面";
       }
     }
+    $("#wallpapers-dir-desc").textContent = `${state.wallpapersDirDisplay} · 已用 ${formatMb(state.wallpapersBytes)}`;
+    $("#wp-dir-mode-pill").textContent = state.isCustomWallpapersDir ? "已自定义" : "默认位置";
+    $("#wp-dir-mode-pill").className = `inline-pill${state.isCustomWallpapersDir ? " ok" : ""}`;
+    $("#reset-wp-dir-btn").style.display = state.isCustomWallpapersDir ? "inline-flex" : "none";
+    const syncInfo = state.config.sync || {};
+    $("#general-sync-desc").textContent = syncInfo.last_sync_summary
+      ? `上次同步：${syncInfo.last_sync_summary}`
+      : "支持坚果云、Alist、Nextcloud 与自建 NAS，在多台电脑间同步设置和壁纸";
     $("#cache-desc").textContent = `${state.cacheDirDisplay} · 已用 ${formatMb(state.cacheBytes)}`;
     applyThemeVisual(state.config.ui?.theme, state.config.ui?.accent);
     renderUpdateSection();
+    renderSyncView();
+  }
+
+  function formatUnixTime(secs) {
+    if (!secs) return "";
+    const d = new Date(secs * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function renderSyncView() {
+    if (!state.config) return;
+    const sync = state.config.sync || {};
+
+    const epInput = $("#sync-endpoint-input");
+    const userInput = $("#sync-user-input");
+    if (document.activeElement !== epInput) epInput.value = sync.endpoint_url || "";
+    if (document.activeElement !== userInput) userInput.value = sync.username || "";
+
+    $("#sync-cred-pill").style.display = state.hasSyncPassword ? "inline-flex" : "none";
+    $("#sync-clear-pwd-btn").style.display = state.hasSyncPassword ? "inline-flex" : "none";
+    $("#sync-pass-hint").textContent = state.hasSyncPassword
+      ? "已安全保存在系统凭据管理器（留空不改密码）"
+      : "仅存系统凭据库，绝不写配置文件";
+
+    $("#sync-opt-settings").checked = sync.sync_settings !== false;
+    $("#sync-opt-sources").checked = sync.sync_sources !== false;
+    $("#sync-opt-wallpapers").checked = sync.sync_wallpapers !== false;
+    $("#sync-opt-auto-apply").checked = Boolean(sync.auto_apply_primary_wallpaper);
+    const maxMb = Number(sync.max_file_size_mb ?? 50);
+    $$("#sync-max-mb-seg .seg-btn").forEach((b) =>
+      b.classList.toggle("active", Number(b.dataset.maxmb) === maxMb)
+    );
+
+    if (sync.last_sync_unix_secs > 0) {
+      $("#sync-status-title").textContent = `上次同步：${formatUnixTime(sync.last_sync_unix_secs)}`;
+      $("#sync-status-desc").textContent = sync.last_sync_summary || "同步完成";
+    } else if (sync.endpoint_url) {
+      $("#sync-status-title").textContent = "已配置 WebDAV 服务器，待首次同步";
+      $("#sync-status-desc").textContent = sync.endpoint_url;
+    } else {
+      $("#sync-status-title").textContent = "尚未配置 WebDAV 服务器";
+      $("#sync-status-desc").textContent =
+        "支持坚果云、Alist、Nextcloud、群晖/威联通 NAS；壁纸按 SHA-256 指纹去重增量同步";
+    }
+
+    const busy = state.syncRunning || state.syncTesting;
+    $("#sync-bidirectional-btn").disabled = busy;
+    $("#sync-push-btn").disabled = busy;
+    $("#sync-pull-btn").disabled = busy;
+    $("#sync-test-btn").disabled = busy;
+    $("#sync-save-btn").disabled = busy;
+    $("#sync-bidirectional-btn").textContent = state.syncRunning ? "同步中..." : "立即双向同步";
+    $("#sync-test-btn").textContent = state.syncTesting ? "正在测试..." : "测试连接";
+
+    const progWrap = $("#sync-progress-wrap");
+    progWrap.classList.toggle("visible", Boolean(state.syncProgress));
+    if (state.syncProgress) {
+      const pct = Math.min(100, Math.max(0, state.syncProgress.percent));
+      $("#sync-progress-fill").style.width = `${pct}%`;
+      $("#sync-progress-pct").textContent = `${pct}%`;
+      $("#sync-progress-detail").textContent = state.syncProgress.detail || "正在同步...";
+    }
   }
 
   // ==================== Remote Update Section ====================
@@ -1558,6 +1650,200 @@
     }
   });
 
+  // Custom Wallpapers Storage Directory controls
+  $("#open-wp-dir-btn").addEventListener("click", async () => {
+    try {
+      await invoke("open_wallpapers_dir");
+    } catch (err) {
+      showToast(`打开目录失败：${err.message}`);
+    }
+  });
+
+  $("#change-wp-dir-btn").addEventListener("click", async () => {
+    try {
+      const res = await invoke("pick_wallpapers_dir");
+      if (res?.config) state.config = res.config;
+      if (res?.wallpapers_dir_display) state.wallpapersDirDisplay = res.wallpapers_dir_display;
+      if (typeof res?.wallpapers_bytes === "number") state.wallpapersBytes = res.wallpapers_bytes;
+      if (typeof res?.is_custom_wallpapers_dir === "boolean") {
+        state.isCustomWallpapersDir = res.is_custom_wallpapers_dir;
+      }
+      renderAll();
+      if (res?.changed) {
+        showToast(
+          res.moved > 0
+            ? `壁纸目录已更新，并自动迁移了 ${res.moved} 份已有壁纸`
+            : "已更改壁纸存储目录"
+        );
+      }
+    } catch (err) {
+      showToast(`更改存储目录失败：${err.message}`);
+    }
+  });
+
+  $("#reset-wp-dir-btn").addEventListener("click", async () => {
+    try {
+      const res = await invoke("reset_wallpapers_dir");
+      if (res?.config) state.config = res.config;
+      if (res?.wallpapers_dir_display) state.wallpapersDirDisplay = res.wallpapers_dir_display;
+      if (typeof res?.wallpapers_bytes === "number") state.wallpapersBytes = res.wallpapers_bytes;
+      state.isCustomWallpapersDir = Boolean(res?.is_custom_wallpapers_dir);
+      renderAll();
+      showToast(
+        res?.moved > 0
+          ? `已恢复默认壁纸目录，并迁回 ${res.moved} 份壁纸`
+          : "已恢复默认壁纸存储目录"
+      );
+    } catch (err) {
+      showToast(`恢复默认目录失败：${err.message}`);
+    }
+  });
+
+  $("#jump-open-sync-btn").addEventListener("click", async () => {
+    if (state.config && !state.config.extensions?.sync_enabled) {
+      const nextExt = { ...state.config.extensions, sync_enabled: true };
+      try {
+        const res = await invoke("update_extensions", nextExt);
+        if (res?.config) state.config = res.config;
+        renderExtensionsView();
+      } catch (err) {
+        showToast(`启用同步扩展失败：${err.message}`);
+        return;
+      }
+    }
+    switchView("ext-sync");
+  });
+
+  // WebDAV Cloud Sync event bindings
+  function collectSyncFormDraft() {
+    const base = state.config?.sync || {};
+    return {
+      ...base,
+      endpoint_url: $("#sync-endpoint-input").value.trim(),
+      username: $("#sync-user-input").value.trim(),
+      sync_settings: $("#sync-opt-settings").checked,
+      sync_sources: $("#sync-opt-sources").checked,
+      sync_wallpapers: $("#sync-opt-wallpapers").checked,
+      auto_apply_primary_wallpaper: $("#sync-opt-auto-apply").checked,
+    };
+  }
+
+  async function persistSyncConfig(extraPatch = {}, toastMsg = null) {
+    const nextSync = { ...collectSyncFormDraft(), ...extraPatch };
+    const pwd = $("#sync-pass-input").value;
+    try {
+      const res = await invoke("save_sync_config", {
+        sync: nextSync,
+        password: pwd || null,
+      });
+      if (res?.config) state.config = res.config;
+      if (typeof res?.has_sync_password === "boolean") {
+        state.hasSyncPassword = res.has_sync_password;
+      }
+      if (pwd) $("#sync-pass-input").value = "";
+      renderGeneralView();
+      if (toastMsg) showToast(toastMsg);
+    } catch (err) {
+      showToast(`保存同步配置失败：${err.message}`);
+    }
+  }
+
+  $("#sync-save-btn").addEventListener("click", () =>
+    persistSyncConfig({}, "WebDAV 同步配置已保存（密码已加密存入系统凭据库）")
+  );
+  $("#sync-opt-settings").addEventListener("change", () =>
+    persistSyncConfig({}, "已更新同步内容选项")
+  );
+  $("#sync-opt-sources").addEventListener("change", () =>
+    persistSyncConfig({}, "已更新同步内容选项")
+  );
+  $("#sync-opt-wallpapers").addEventListener("change", () =>
+    persistSyncConfig({}, "已更新同步内容选项")
+  );
+  $("#sync-opt-auto-apply").addEventListener("change", () =>
+    persistSyncConfig({}, "已更新同步后应用偏好")
+  );
+  $$("#sync-max-mb-seg .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mb = Number(btn.dataset.maxmb);
+      persistSyncConfig(
+        { max_file_size_mb: mb },
+        mb === 0 ? "已设为不限制单文件同步体积" : `单文件同步上限已设为 ${mb} MB`
+      );
+    });
+  });
+
+  $("#sync-clear-pwd-btn").addEventListener("click", async () => {
+    try {
+      await invoke("clear_sync_password");
+      state.hasSyncPassword = false;
+      $("#sync-pass-input").value = "";
+      renderSyncView();
+      showToast("已从系统凭据管理器清除 WebDAV 密码");
+    } catch (err) {
+      showToast(`清除密码失败：${err.message}`);
+    }
+  });
+
+  $("#sync-test-btn").addEventListener("click", async () => {
+    if (state.syncTesting || state.syncRunning) return;
+    state.syncTesting = true;
+    renderSyncView();
+    try {
+      await invoke("test_webdav_connection", {
+        endpoint_url: $("#sync-endpoint-input").value.trim() || null,
+        username: $("#sync-user-input").value.trim() || null,
+        password: $("#sync-pass-input").value || null,
+      });
+      showToast("WebDAV 服务器连接成功，目录可正常读写！");
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.syncTesting = false;
+      renderSyncView();
+    }
+  });
+
+  async function triggerWebDavSync(mode) {
+    if (state.syncRunning || state.syncTesting) return;
+    state.syncRunning = true;
+    state.syncProgress = { stage: "connecting", detail: "正在连接 WebDAV...", percent: 5 };
+    renderSyncView();
+    try {
+      const res = await invoke("run_webdav_sync", {
+        mode,
+        endpoint_url: $("#sync-endpoint-input").value.trim() || null,
+        username: $("#sync-user-input").value.trim() || null,
+        password: $("#sync-pass-input").value || null,
+      });
+      if (res?.config) state.config = res.config;
+      if (typeof res?.wallpapers_bytes === "number") state.wallpapersBytes = res.wallpapers_bytes;
+      if (typeof res?.has_sync_password === "boolean") {
+        state.hasSyncPassword = res.has_sync_password;
+      }
+      if (res?.diagnostics) state.diagnostics = res.diagnostics;
+      $("#sync-pass-input").value = "";
+      state.discoverLoadedOnce = false;
+      renderAll();
+      showToast(`同步完成：${res?.report?.summary || "两端已保持一致"}`);
+    } catch (err) {
+      showToast(`同步失败：${err.message}`);
+    } finally {
+      state.syncRunning = false;
+      setTimeout(() => {
+        if (!state.syncRunning) {
+          state.syncProgress = null;
+          renderSyncView();
+        }
+      }, 1800);
+      renderSyncView();
+    }
+  }
+
+  $("#sync-bidirectional-btn").addEventListener("click", () => triggerWebDavSync("bidirectional"));
+  $("#sync-push-btn").addEventListener("click", () => triggerWebDavSync("push_only"));
+  $("#sync-pull-btn").addEventListener("click", () => triggerWebDavSync("pull_only"));
+
   // Remote Update event bindings
   $("#check-update-btn").addEventListener("click", () => runUpdateCheck(true));
   $("#auto-update-toggle").addEventListener("change", async (e) => {
@@ -1659,12 +1945,16 @@
   async function bootstrap() {
     try {
       const data = await invoke("bootstrap");
-      state.version = data.version || "0.5.0";
+      state.version = data.version || "0.6.0";
       state.isInstalledMode = Boolean(data.is_installed_mode);
       state.defaultManifestUrl = data.default_manifest_url || "";
       state.config = data.config;
+      state.wallpapersDirDisplay = data.wallpapers_dir_display || "";
+      state.wallpapersBytes = data.wallpapers_bytes || 0;
+      state.isCustomWallpapersDir = Boolean(data.is_custom_wallpapers_dir);
       state.cacheBytes = data.cache_bytes || 0;
       state.cacheDirDisplay = data.cache_dir_display || "";
+      state.hasSyncPassword = Boolean(data.has_sync_password);
       state.daemonOnline = Boolean(data.daemon_online);
       state.diagnostics = data.diagnostics || null;
       syncDraftFromSelectedDisplay();

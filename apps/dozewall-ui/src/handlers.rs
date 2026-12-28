@@ -7,14 +7,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dozewall_core::config::{
     AppConfig, DEFAULT_UPDATE_MANIFEST_URL, ExtensionPreferences, LocalWallpaperItem,
-    UiPreferences, UpdatePreferences, WallpaperSourceConfig, WallpaperSourceKind,
+    SyncPreferences, UiPreferences, UpdatePreferences, WallpaperSourceConfig, WallpaperSourceKind,
     thumbnail_cache_dir, updates_download_dir, wallpapers_download_dir,
 };
 use dozewall_core::ipc::{DaemonDiagnostics, DaemonResponse, UiToDaemonCommand};
 use dozewall_core::model::{DisplayId, PowerPolicy, ScaleMode, WallpaperAsset, WallpaperKind};
 use dozewall_platform_win::autostart::{is_autostart_enabled, set_autostart_enabled};
+use dozewall_platform_win::credentials::{
+    WEBDAV_CREDENTIAL_TARGET, delete_secret, has_secret, load_secret, save_secret,
+};
 use dozewall_sources::downloader::download_remote_wallpaper;
 use dozewall_sources::{RemoteWallpaperItem, SourceRegistry, validate_public_http_url};
+use dozewall_sync::webdav::{WebDavAccount, normalize_webdav_folder_url};
+use dozewall_sync::{SyncMode, run_webdav_sync, test_webdav_account};
 use dozewall_updater::{
     check_for_updates, detect_is_installed_mode, download_and_verify_installer,
     launch_verified_installer, validate_https_update_url,
@@ -27,7 +32,8 @@ use crate::daemon_client::{
     ensure_daemon_ready_for_ui, query_live_diagnostics, send_command, start_daemon_and_wait,
 };
 use crate::library::{
-    clear_thumbnail_cache, compute_cache_size_bytes, is_video_path, reveal_in_file_manager,
+    clear_thumbnail_cache, compute_cache_size_bytes, compute_directory_size_bytes, is_video_path,
+    migrate_wallpapers_directory, open_folder_in_file_manager, reveal_in_file_manager,
 };
 use crate::rpc::{UiHostEvent, UiPushEvent, UiRpcRequest, UiRpcResponse};
 
@@ -75,8 +81,12 @@ struct BootstrapPayload {
     is_installed_mode: bool,
     default_manifest_url: &'static str,
     config: AppConfig,
+    wallpapers_dir_display: String,
+    wallpapers_bytes: u64,
+    is_custom_wallpapers_dir: bool,
     cache_bytes: u64,
     cache_dir_display: String,
+    has_sync_password: bool,
     daemon_online: bool,
     diagnostics: Option<DaemonDiagnostics>,
 }
@@ -121,6 +131,60 @@ pub fn commit_imported_items(
     }))
 }
 
+/// 主线程完成目录选择后，迁移已下载壁纸到新目录并持久化新的壁纸存储路径。
+pub fn commit_wallpapers_dir_change(
+    state: &UiAppState,
+    picked: Option<PathBuf>,
+) -> Result<Value, String> {
+    let Some(new_dir) = picked else {
+        let cur = state.snapshot_config();
+        let wp_dir = cur.effective_wallpapers_dir();
+        return Ok(json!({
+            "changed": false,
+            "moved": 0,
+            "wallpapers_dir_display": wp_dir.display().to_string(),
+            "wallpapers_bytes": compute_directory_size_bytes(&wp_dir),
+            "is_custom_wallpapers_dir": cur.custom_wallpapers_dir.is_some(),
+            "config": cur,
+        }));
+    };
+
+    let old_dir = state.snapshot_config().effective_wallpapers_dir();
+    if old_dir == new_dir {
+        let cur = state.snapshot_config();
+        return Ok(json!({
+            "changed": false,
+            "moved": 0,
+            "wallpapers_dir_display": new_dir.display().to_string(),
+            "wallpapers_bytes": compute_directory_size_bytes(&new_dir),
+            "is_custom_wallpapers_dir": cur.custom_wallpapers_dir.is_some(),
+            "config": cur,
+        }));
+    }
+
+    let mut moved_count = 0usize;
+    let default_dir = wallpapers_download_dir();
+    let updated = state.update_config(|cfg| {
+        moved_count = migrate_wallpapers_directory(cfg, &old_dir, &new_dir)?;
+        cfg.custom_wallpapers_dir = if new_dir == default_dir {
+            None
+        } else {
+            Some(new_dir.clone())
+        };
+        Ok(())
+    })?;
+
+    let _ = send_command(&UiToDaemonCommand::ReloadExtensions);
+    Ok(json!({
+        "changed": true,
+        "moved": moved_count,
+        "wallpapers_dir_display": new_dir.display().to_string(),
+        "wallpapers_bytes": compute_directory_size_bytes(&new_dir),
+        "is_custom_wallpapers_dir": updated.custom_wallpapers_dir.is_some(),
+        "config": updated,
+    }))
+}
+
 fn dispatch_action(
     state: &UiAppState,
     req: &UiRpcRequest,
@@ -130,6 +194,8 @@ fn dispatch_action(
         "bootstrap" => {
             let mut cfg = state.snapshot_config();
             cfg.autostart_enabled = is_autostart_enabled();
+            let wp_dir = cfg.effective_wallpapers_dir();
+            let is_custom_wp_dir = cfg.custom_wallpapers_dir.is_some();
             let diag = ensure_daemon_ready_for_ui();
             UiRpcResponse::ok(
                 req.id,
@@ -138,8 +204,12 @@ fn dispatch_action(
                     is_installed_mode: detect_is_installed_mode(),
                     default_manifest_url: DEFAULT_UPDATE_MANIFEST_URL,
                     config: cfg,
+                    wallpapers_dir_display: wp_dir.display().to_string(),
+                    wallpapers_bytes: compute_directory_size_bytes(&wp_dir),
+                    is_custom_wallpapers_dir: is_custom_wp_dir,
                     cache_bytes: compute_cache_size_bytes(),
                     cache_dir_display: thumbnail_cache_dir().display().to_string(),
+                    has_sync_password: has_secret(WEBDAV_CREDENTIAL_TARGET),
                     daemon_online: diag.is_some(),
                     diagnostics: diag,
                 },
@@ -194,6 +264,27 @@ fn dispatch_action(
         "update_update_preferences" => handle_update_update_preferences(state, req),
         "check_updates" => handle_check_updates(state, req),
         "download_and_install_update" => handle_download_and_install_update(req, proxy),
+        "open_wallpapers_dir" => {
+            let wp_dir = state.snapshot_config().effective_wallpapers_dir();
+            match open_folder_in_file_manager(&wp_dir) {
+                Ok(()) => UiRpcResponse::ok(req.id, json!({ "ok": true })),
+                Err(err) => UiRpcResponse::err(req.id, err),
+            }
+        }
+        "reset_wallpapers_dir" => {
+            let default_dir = wallpapers_download_dir();
+            match commit_wallpapers_dir_change(state, Some(default_dir)) {
+                Ok(data) => UiRpcResponse::ok(req.id, data),
+                Err(err) => UiRpcResponse::err(req.id, err),
+            }
+        }
+        "save_sync_config" => handle_save_sync_config(state, req),
+        "clear_sync_password" => match delete_secret(WEBDAV_CREDENTIAL_TARGET) {
+            Ok(()) => UiRpcResponse::ok(req.id, json!({ "has_sync_password": false })),
+            Err(err) => UiRpcResponse::err(req.id, err.to_string()),
+        },
+        "test_webdav_connection" => handle_test_webdav_connection(state, req),
+        "run_webdav_sync" => handle_run_webdav_sync(state, req, proxy),
         "set_autostart" => handle_set_autostart(state, req),
         "clear_cache" => match clear_thumbnail_cache() {
             Ok(freed) => UiRpcResponse::ok(
@@ -453,9 +544,10 @@ fn handle_download_and_apply(
     let item_id = item.id.clone();
     let mut last_pct: u8 = 0;
 
+    let download_dir = state.snapshot_config().effective_wallpapers_dir();
     let downloaded = match download_remote_wallpaper(
         &item,
-        &wallpapers_download_dir(),
+        &download_dir,
         &thumbnail_cache_dir(),
         |done, total| {
             let pct = total
@@ -494,6 +586,7 @@ fn handle_download_and_apply(
         fps_label: item.fps_label.clone(),
         source_name: item.source_name.clone(),
         remote_item_id: Some(item.id.clone()),
+        content_sha256: None,
     };
 
     if let Err(err) = state.update_config(|c| {
@@ -531,11 +624,13 @@ fn handle_download_and_apply(
     }
     let _ = send_command(&UiToDaemonCommand::ReloadExtensions);
 
+    let wp_dir = state.snapshot_config().effective_wallpapers_dir();
     UiRpcResponse::ok(
         req.id,
         json!({
             "local_item": local_item,
             "config": state.snapshot_config(),
+            "wallpapers_bytes": compute_directory_size_bytes(&wp_dir),
             "cache_bytes": compute_cache_size_bytes(),
             "diagnostics": query_live_diagnostics(),
         }),
@@ -854,4 +949,222 @@ fn handle_download_and_install_update(
         });
 
     UiRpcResponse::ok(req.id, json!({ "launched": true }))
+}
+
+#[derive(Deserialize)]
+struct SaveSyncConfigPayload {
+    sync: SyncPreferences,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+fn handle_save_sync_config(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResponse {
+    let payload: SaveSyncConfigPayload = match serde_json::from_value(req.payload.clone()) {
+        Ok(p) => p,
+        Err(e) => return UiRpcResponse::err(req.id, format!("同步配置参数错误: {e}")),
+    };
+
+    let mut next_sync = payload.sync;
+    if !next_sync.endpoint_url.trim().is_empty() {
+        match normalize_webdav_folder_url(&next_sync.endpoint_url) {
+            Ok(norm) => next_sync.endpoint_url = norm,
+            Err(err) => return UiRpcResponse::err(req.id, err.to_string()),
+        }
+    }
+    next_sync.username = next_sync.username.trim().to_string();
+
+    if let Some(pwd) = payload.password.as_deref().filter(|p| !p.is_empty()) {
+        let user_for_cred = if next_sync.username.is_empty() {
+            "webdav"
+        } else {
+            &next_sync.username
+        };
+        if let Err(err) = save_secret(WEBDAV_CREDENTIAL_TARGET, user_for_cred, pwd) {
+            return UiRpcResponse::err(req.id, err.to_string());
+        }
+    }
+
+    let updated = match state.update_config(|c| {
+        // 保留既有上次同步时间与摘要，不因修改开关而被前端旧值覆盖
+        let prev_ts = c.sync.last_sync_unix_secs;
+        let prev_summary = c.sync.last_sync_summary.clone();
+        c.sync = next_sync;
+        if c.sync.last_sync_unix_secs == 0 {
+            c.sync.last_sync_unix_secs = prev_ts;
+            c.sync.last_sync_summary = prev_summary;
+        }
+        Ok(())
+    }) {
+        Ok(c) => c,
+        Err(err) => return UiRpcResponse::err(req.id, err),
+    };
+
+    UiRpcResponse::ok(
+        req.id,
+        json!({
+            "config": updated,
+            "has_sync_password": has_secret(WEBDAV_CREDENTIAL_TARGET),
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct TestWebDavPayload {
+    #[serde(default)]
+    endpoint_url: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+fn resolve_webdav_account(
+    cfg: &AppConfig,
+    endpoint_override: Option<&str>,
+    username_override: Option<&str>,
+    password_override: Option<&str>,
+) -> Result<WebDavAccount, String> {
+    let url = endpoint_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.sync.endpoint_url);
+    let user = username_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.sync.username);
+    let pwd = match password_override.filter(|p| !p.is_empty()) {
+        Some(p) => p.to_string(),
+        None => load_secret(WEBDAV_CREDENTIAL_TARGET)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                "尚未保存 WebDAV 密码，请填写应用专用密码并保存（密码仅存放在系统凭据管理器）"
+                    .to_string()
+            })?,
+    };
+    WebDavAccount::new(url, user, &pwd).map_err(|e| e.to_string())
+}
+
+fn handle_test_webdav_connection(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResponse {
+    let payload: TestWebDavPayload =
+        serde_json::from_value(req.payload.clone()).unwrap_or(TestWebDavPayload {
+            endpoint_url: None,
+            username: None,
+            password: None,
+        });
+    let cfg = state.snapshot_config();
+    let account = match resolve_webdav_account(
+        &cfg,
+        payload.endpoint_url.as_deref(),
+        payload.username.as_deref(),
+        payload.password.as_deref(),
+    ) {
+        Ok(acc) => acc,
+        Err(err) => return UiRpcResponse::err(req.id, err),
+    };
+
+    match test_webdav_account(account) {
+        Ok(()) => UiRpcResponse::ok(req.id, json!({ "ok": true })),
+        Err(err) => UiRpcResponse::err(req.id, err.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct RunSyncPayload {
+    mode: SyncMode,
+    #[serde(default)]
+    endpoint_url: Option<String>,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+fn handle_run_webdav_sync(
+    state: &UiAppState,
+    req: &UiRpcRequest,
+    proxy: &EventLoopProxy<UiHostEvent>,
+) -> UiRpcResponse {
+    let payload: RunSyncPayload = match serde_json::from_value(req.payload.clone()) {
+        Ok(p) => p,
+        Err(e) => return UiRpcResponse::err(req.id, format!("同步参数错误: {e}")),
+    };
+
+    let mut working_cfg = state.snapshot_config();
+    let account = match resolve_webdav_account(
+        &working_cfg,
+        payload.endpoint_url.as_deref(),
+        payload.username.as_deref(),
+        payload.password.as_deref(),
+    ) {
+        Ok(acc) => acc,
+        Err(err) => return UiRpcResponse::err(req.id, err),
+    };
+
+    // 若用户在输入框临时改了地址或账号/密码，先顺手持久化（密码进系统凭据管理器）
+    if let Some(ref pwd) = payload.password
+        && !pwd.is_empty()
+    {
+        let _ = save_secret(WEBDAV_CREDENTIAL_TARGET, &account.username, pwd);
+    }
+    working_cfg.sync.endpoint_url = account.base_url.clone();
+    working_cfg.sync.username = account.username.clone();
+
+    let report = match run_webdav_sync(account, &mut working_cfg, payload.mode, |progress| {
+        let _ = proxy.send_event(UiHostEvent::Push(UiPushEvent {
+            event: "sync_progress".to_string(),
+            payload: serde_json::to_value(progress).unwrap_or_default(),
+        }));
+    }) {
+        Ok(r) => r,
+        Err(err) => return UiRpcResponse::err(req.id, err.to_string()),
+    };
+
+    let saved_cfg = match state.update_config(|c| {
+        *c = working_cfg.clone();
+        Ok(())
+    }) {
+        Ok(c) => c,
+        Err(err) => return UiRpcResponse::err(req.id, err),
+    };
+
+    // 若同步更新了省电策略或外观/托盘偏好，实时通知后台守护同步生效
+    let _ = send_command(&UiToDaemonCommand::UpdatePowerPolicy(saved_cfg.power_policy));
+    let _ = send_command(&UiToDaemonCommand::ReloadExtensions);
+
+    // 若用户开启了「拉取后自动应用主屏壁纸」，同步把主屏切换为云端最新主屏壁纸
+    if let Some(ref wp_id) = report.suggested_primary_wallpaper_id
+        && let Some(item) = saved_cfg.local_library.iter().find(|w| &w.id == wp_id)
+        && let Some(diag) = query_live_diagnostics()
+        && let Some(primary) = diag
+            .displays
+            .iter()
+            .find(|d| d.display.is_primary)
+            .or_else(|| diag.displays.first())
+    {
+        let asset = WallpaperAsset {
+            path: item.path.clone(),
+            kind: if is_video_path(&item.path) {
+                WallpaperKind::Video { volume_percent: 0 }
+            } else {
+                WallpaperKind::StaticImage
+            },
+            scale_mode: ScaleMode::Fill,
+        };
+        let _ = send_command(&UiToDaemonCommand::SetWallpaper {
+            display_id: primary.display.id.clone(),
+            asset,
+        });
+    }
+
+    let wp_dir = saved_cfg.effective_wallpapers_dir();
+    UiRpcResponse::ok(
+        req.id,
+        json!({
+            "report": report,
+            "config": saved_cfg,
+            "wallpapers_bytes": compute_directory_size_bytes(&wp_dir),
+            "has_sync_password": has_secret(WEBDAV_CREDENTIAL_TARGET),
+            "diagnostics": query_live_diagnostics(),
+        }),
+    )
 }

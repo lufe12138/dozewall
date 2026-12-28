@@ -77,7 +77,118 @@ pub fn build_local_item_from_path(
         },
         source_name: source_name.to_string(),
         remote_item_id,
+        content_sha256: None,
     }
+}
+
+/// 弹出系统原生文件夹选择框，供用户自定义壁纸存储目录。
+pub fn pick_wallpapers_folder(initial_dir: &Path) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new().set_title("选择 DozeWall 壁纸存储目录");
+    if initial_dir.is_dir() {
+        dialog = dialog.set_directory(initial_dir);
+    }
+    dialog.pick_folder()
+}
+
+/// 在系统文件管理器中直接打开指定文件夹（若尚未创建则先自动创建）。
+pub fn open_folder_in_file_manager(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("创建目录失败: {e}"))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("打开资源管理器失败: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("打开访达失败: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+        Ok(())
+    }
+}
+
+/// 统计指定目录内全部一级文件的总占用字节数。
+pub fn compute_directory_size_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// 将旧存储目录内由 DozeWall 托管下载的壁纸平滑迁移到新目录，并同步更新壁纸库与显示器路径引用。
+///
+/// - 支持跨盘符搬迁（如 `C:\...` -> `D:\...`）：`rename` 跨卷失败时自动降级为复制 + 核对字节数 + 删除源文件；
+/// - 用户从其他文件夹手动导入的本地壁纸保持在原位不动。
+pub fn migrate_wallpapers_directory(
+    cfg: &mut AppConfig,
+    old_dir: &Path,
+    new_dir: &Path,
+) -> Result<usize, String> {
+    fs::create_dir_all(new_dir).map_err(|e| format!("创建新壁纸存储目录失败: {e}"))?;
+    if old_dir == new_dir {
+        return Ok(0);
+    }
+
+    let mut moved_count = 0usize;
+    let mut path_remaps: Vec<(PathBuf, PathBuf)> = Vec::new();
+
+    for item in &mut cfg.local_library {
+        if !item.path.starts_with(old_dir) || !item.path.is_file() {
+            continue;
+        }
+        let Some(file_name) = item.path.file_name() else {
+            continue;
+        };
+        let target_path = new_dir.join(file_name);
+        if target_path == item.path {
+            continue;
+        }
+        move_file_cross_volume(&item.path, &target_path)?;
+        path_remaps.push((item.path.clone(), target_path.clone()));
+        item.path = target_path;
+        moved_count += 1;
+    }
+
+    for asset in cfg.displays.values_mut() {
+        if let Some((_, new_path)) = path_remaps.iter().find(|(old_p, _)| *old_p == asset.path) {
+            asset.path = new_path.clone();
+        }
+    }
+
+    Ok(moved_count)
+}
+
+fn move_file_cross_volume(src: &Path, dst: &Path) -> Result<(), String> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    let src_len = fs::metadata(src)
+        .map_err(|e| format!("读取待迁移壁纸大小失败: {e}"))?
+        .len();
+    let copied = fs::copy(src, dst).map_err(|e| format!("复制壁纸到新目录失败: {e}"))?;
+    if copied != src_len {
+        let _ = fs::remove_file(dst);
+        return Err("跨盘迁移壁纸后文件长度不一致，已保留原文件".to_string());
+    }
+    let _ = fs::remove_file(src);
+    Ok(())
 }
 
 pub fn is_video_path(path: &Path) -> bool {
@@ -143,16 +254,7 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
 
 /// 计算缩略图缓存目录当前占用的总字节数。
 pub fn compute_cache_size_bytes() -> u64 {
-    let dir = thumbnail_cache_dir();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter_map(|e| e.metadata().ok())
-        .filter(|m| m.is_file())
-        .map(|m| m.len())
-        .sum()
+    compute_directory_size_bytes(&thumbnail_cache_dir())
 }
 
 /// 清空封面缩略图缓存目录（不会删除用户本地导入或已下载的壁纸原文件）。
@@ -274,5 +376,62 @@ mod tests {
         assert_eq!(full.content_range, None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_managed_wallpapers_and_updates_library_and_display_paths() {
+        use dozewall_core::model::{DisplayId, ScaleMode, WallpaperAsset, WallpaperKind};
+
+        let base = std::env::temp_dir().join(format!("dozewall-mig-dir-{}", std::process::id()));
+        let old_dir = base.join("old");
+        let new_dir = base.join("new");
+        let external_dir = base.join("external");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&external_dir).unwrap();
+
+        let managed_file = old_dir.join("bing_4k.jpg");
+        let external_file = external_dir.join("custom.mp4");
+        fs::write(&managed_file, b"image-bytes").unwrap();
+        fs::write(&external_file, b"video-bytes").unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.local_library.push(build_local_item_from_path(
+            managed_file.clone(),
+            1,
+            "必应每日 4K",
+            None,
+            None,
+        ));
+        cfg.local_library.push(build_local_item_from_path(
+            external_file.clone(),
+            2,
+            "本地导入",
+            None,
+            None,
+        ));
+        cfg.displays.insert(
+            DisplayId::new("disp-1"),
+            WallpaperAsset {
+                path: managed_file.clone(),
+                kind: WallpaperKind::StaticImage,
+                scale_mode: ScaleMode::Fill,
+            },
+        );
+
+        let moved = migrate_wallpapers_directory(&mut cfg, &old_dir, &new_dir).unwrap();
+        assert_eq!(moved, 1);
+        assert_eq!(cfg.local_library[0].path, new_dir.join("bing_4k.jpg"));
+        assert!(new_dir.join("bing_4k.jpg").is_file());
+        // 外部手动导入的视频保持原位不动
+        assert_eq!(cfg.local_library[1].path, external_file);
+        assert!(external_file.is_file());
+        // 显示器绑定路径同步更新
+        assert_eq!(
+            cfg.displays.get(&DisplayId::new("disp-1")).unwrap().path,
+            new_dir.join("bing_4k.jpg")
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

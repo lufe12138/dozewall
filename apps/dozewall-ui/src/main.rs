@@ -21,9 +21,12 @@ use tao::window::{Icon, WindowBuilder};
 use wry::http::{Response, StatusCode, header};
 use wry::{WebContext, WebViewBuilder};
 
-use crate::handlers::{UiAppState, commit_imported_items, handle_rpc_async};
+use crate::handlers::{
+    UiAppState, commit_imported_items, commit_wallpapers_dir_change, handle_rpc_async,
+};
 use crate::library::{
-    mime_for_path, pick_local_wallpapers, read_file_range, resolve_allowed_media_path,
+    mime_for_path, pick_local_wallpapers, pick_wallpapers_folder, read_file_range,
+    resolve_allowed_media_path,
 };
 use crate::rpc::{UiHostEvent, UiRpcRequest, UiRpcResponse, build_push_script, build_reply_script};
 
@@ -230,10 +233,20 @@ fn main() {
                 Err(_) => return,
             };
 
-            // 文件选择对话框需要在 UI 线程安全触发，避免 macOS AppKit 跨线程断言
+            // 文件/目录选择对话框需要在 UI 线程安全触发，避免 macOS AppKit 跨线程断言
             if req.action == "import_local_files" {
                 let picked = pick_local_wallpapers();
                 let resp = match commit_imported_items(&ipc_state, picked) {
+                    Ok(data) => UiRpcResponse::ok(req.id, data),
+                    Err(err) => UiRpcResponse::err(req.id, err),
+                };
+                let _ = ipc_proxy.send_event(UiHostEvent::RpcReply(resp));
+                return;
+            }
+            if req.action == "pick_wallpapers_dir" {
+                let cur_dir = ipc_state.snapshot_config().effective_wallpapers_dir();
+                let picked = pick_wallpapers_folder(&cur_dir);
+                let resp = match commit_wallpapers_dir_change(&ipc_state, picked) {
                     Ok(data) => UiRpcResponse::ok(req.id, data),
                     Err(err) => UiRpcResponse::err(req.id, err),
                 };

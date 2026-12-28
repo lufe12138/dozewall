@@ -89,6 +89,9 @@ pub struct LocalWallpaperItem {
     /// 若来自社区动态源，保留其原始条目 ID 以便发现页直接识别“已入库”。
     #[serde(default)]
     pub remote_item_id: Option<String>,
+    /// 缓存的文件 SHA-256 指纹（用于 WebDAV 多设备同步快速增量去重，不重复传输相同壁纸）。
+    #[serde(default)]
+    pub content_sha256: Option<String>,
 }
 
 /// 动态壁纸源的协议适配类型（高内聚低耦合扩展点）。
@@ -182,6 +185,54 @@ impl Default for UpdatePreferences {
     }
 }
 
+/// WebDAV 多设备同步偏好设置（严格不包含密码：密码仅保存在操作系统凭据管理器中）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncPreferences {
+    /// WebDAV 服务器文件夹地址（如 `https://dav.jianguoyun.com/dav/DozeWall/`）。
+    #[serde(default)]
+    pub endpoint_url: String,
+    /// WebDAV 登录用户名（如网盘账号邮箱）。
+    #[serde(default)]
+    pub username: String,
+    /// 是否同步外观、省电策略与轮播偏好。
+    #[serde(default = "default_true")]
+    pub sync_settings: bool,
+    /// 是否同步动态壁纸源订阅列表。
+    #[serde(default = "default_true")]
+    pub sync_sources: bool,
+    /// 是否同步壁纸库元数据与增量去重壁纸文件。
+    #[serde(default = "default_true")]
+    pub sync_wallpapers: bool,
+    /// 单份壁纸允许上传/下载同步的最大体积（MiB，`0` 表示不限制，默认 50 MiB 防网盘流量耗尽）。
+    #[serde(default = "default_sync_max_file_mb")]
+    pub max_file_size_mb: u32,
+    /// 从云端拉取同步后，是否自动把云端记录的主屏壁纸应用到本机主屏（默认关闭，保护多设备独立桌面）。
+    #[serde(default)]
+    pub auto_apply_primary_wallpaper: bool,
+    /// 最近一次同步完成的 Unix 秒级时间戳。
+    #[serde(default)]
+    pub last_sync_unix_secs: u64,
+    /// 最近一次同步结果摘要文本。
+    #[serde(default)]
+    pub last_sync_summary: String,
+}
+
+impl Default for SyncPreferences {
+    fn default() -> Self {
+        Self {
+            endpoint_url: String::new(),
+            username: String::new(),
+            sync_settings: true,
+            sync_sources: true,
+            sync_wallpapers: true,
+            max_file_size_mb: default_sync_max_file_mb(),
+            auto_apply_primary_wallpaper: false,
+            last_sync_unix_secs: 0,
+            last_sync_summary: String::new(),
+        }
+    }
+}
+
 /// DozeWall 持久化主配置（由 `dozewalld` 与 `dozewall-ui` 共享读写）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -205,6 +256,12 @@ pub struct AppConfig {
     /// 远程更新检查偏好与镜像地址。
     #[serde(default)]
     pub updates: UpdatePreferences,
+    /// 用户自定义的壁纸存储目录（未设置时默认使用系统数据目录下的 `wallpapers/`）。
+    #[serde(default)]
+    pub custom_wallpapers_dir: Option<PathBuf>,
+    /// WebDAV 多设备同步配置（不含任何密码）。
+    #[serde(default)]
+    pub sync: SyncPreferences,
     /// 用户本地壁纸库索引。
     #[serde(default)]
     pub local_library: Vec<LocalWallpaperItem>,
@@ -226,11 +283,17 @@ impl Default for AppConfig {
             autostart_enabled: false,
             onboarding_completed: false,
             updates: UpdatePreferences::default(),
+            custom_wallpapers_dir: None,
+            sync: SyncPreferences::default(),
             local_library: Vec::new(),
             sources: default_sources(),
             extensions: ExtensionPreferences::default(),
         }
     }
+}
+
+fn default_sync_max_file_mb() -> u32 {
+    50
 }
 
 fn default_schema_version() -> u32 {
@@ -335,6 +398,15 @@ pub fn updates_download_dir() -> PathBuf {
 }
 
 impl AppConfig {
+    /// 返回当前生效的壁纸存储目录（若用户自定义了有效路径则优先使用，否则回退默认目录）。
+    pub fn effective_wallpapers_dir(&self) -> PathBuf {
+        self.custom_wallpapers_dir
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned()
+            .unwrap_or_else(wallpapers_download_dir)
+    }
+
     /// 从指定路径读取配置文件；若文件不存在则返回默认配置。
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         if !path.exists() {
@@ -444,11 +516,20 @@ mod tests {
             fps_label: "60 FPS".to_string(),
             source_name: "本地导入".to_string(),
             remote_item_id: None,
+            content_sha256: Some("abc123".to_string()),
         });
 
+        cfg.custom_wallpapers_dir = Some(PathBuf::from("D:/MyWallpapers"));
+        cfg.sync.endpoint_url = "https://dav.jianguoyun.com/dav/DozeWall/".to_string();
+        cfg.sync.username = "user@example.com".to_string();
+
         cfg.save_to_path(&path).expect("save config");
+        let raw_json = fs::read_to_string(&path).expect("read json");
+        assert!(!raw_json.contains("password"), "config.json 严禁出现明文密码字段");
+
         let loaded = AppConfig::load_from_path(&path).expect("load config");
         assert_eq!(loaded, cfg);
+        assert_eq!(loaded.effective_wallpapers_dir(), PathBuf::from("D:/MyWallpapers"));
 
         let _ = fs::remove_dir_all(&dir);
     }

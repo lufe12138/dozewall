@@ -101,7 +101,7 @@ jobs:
             version = $appVersion
             tag = $tagName
             published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            notes = "DozeWall $tagName：包含安装向导、首次启动引导、必应每日 4K 官方源、高分屏自定义托盘浮窗与安全远程更新。"
+            notes = "DozeWall $tagName：新增自定义壁纸存储目录（支持跨盘平滑迁移）与 WebDAV 多设备同步（支持坚果云/Alist/Nextcloud/NAS，密码加密存入系统凭据管理器，壁纸按 SHA-256 指纹增量去重）。"
             release_url = "https://github.com/$repo/releases/tag/$tagName"
             windows_x86_64 = [ordered]@{
               installer_url = "$releaseBase/DozeWall-Setup-x86_64.exe"
