@@ -62,8 +62,24 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "{app}\dozewall-ui.exe"; Description: "立即启动 DozeWall 管理中心"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\dozewalld.exe"; Parameters: "--restore"; Flags: nowait skipifnotsilent
+Filename: "{app}\dozewall-ui.exe"; Flags: nowait skipifnotsilent; Check: ShouldReopenUiAfterSilentUpdate
 
 [Code]
+function ShouldReopenUiAfterSilentUpdate(): Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/verysilent') = 0 then
+    begin
+      Result := False;
+      Break;
+    end;
+  end;
+end;
+
 procedure StopRunningDozeWall();
 var
   ResultCode: Integer;
