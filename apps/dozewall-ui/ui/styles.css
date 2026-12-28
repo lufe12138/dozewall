@@ -1128,10 +1128,100 @@ html[data-theme="dark"] .topo-stand-foot { background: #3E4351; }
   color: var(--accent);
 }
 
+/* Selective Playlist Wallpaper Picker Grid */
+.playlist-pick-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border-divider);
+}
+.playlist-pick-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 14px 16px 16px;
+}
+.playlist-pick-card {
+  position: relative;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  border: 2px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+  transition: border-color 140ms ease, transform 120ms var(--ease-spring), opacity 140ms ease;
+}
+.playlist-pick-card:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+.playlist-pick-card.selected {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.playlist-pick-thumb {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+.playlist-pick-thumb img,
+.playlist-pick-thumb video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.playlist-pick-check {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  background: rgba(15, 23, 42, 0.52);
+  color: transparent;
+  border: 1.5px solid rgba(255, 255, 255, 0.78);
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.playlist-pick-card.selected .playlist-pick-check {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+.playlist-pick-meta {
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.playlist-pick-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.playlist-pick-kind {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
 @media (max-width: 960px) {
   .gallery-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .health-plate { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .sync-form-grid { grid-template-columns: 1fr; }
   .sync-action-grid { grid-template-columns: 1fr; }
   .daynight-grid { grid-template-columns: 1fr; }
+  .playlist-pick-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

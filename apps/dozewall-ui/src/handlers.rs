@@ -459,6 +459,15 @@ fn handle_remove_local_wallpaper(state: &UiAppState, req: &UiRpcRequest) -> UiRp
         if let Some(pos) = c.local_library.iter().position(|w| w.id == payload.id) {
             removed_path = Some(c.local_library.remove(pos).path);
         }
+        c.extensions
+            .playlist_wallpaper_ids
+            .retain(|id| id != &payload.id);
+        if c.extensions.daynight_day_wallpaper_id.as_deref() == Some(payload.id.as_str()) {
+            c.extensions.daynight_day_wallpaper_id = None;
+        }
+        if c.extensions.daynight_night_wallpaper_id.as_deref() == Some(payload.id.as_str()) {
+            c.extensions.daynight_night_wallpaper_id = None;
+        }
         Ok(())
     }) {
         Ok(c) => c,

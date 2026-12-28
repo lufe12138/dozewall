@@ -57,7 +57,7 @@
   // ==================== Live Application State ====================
   const state = {
     activeView: "library",
-    version: "0.7.2",
+    version: "0.7.3",
     platform: "windows",
     isInstalledMode: false,
     uninstallMode: "portable",
@@ -339,7 +339,6 @@
   function renderLibraryView() {
     const lib = getLibrary();
     $("#nav-library-count").textContent = String(lib.length);
-    $("#ext-playlist-count").textContent = String(lib.length);
 
     const grid = $("#library-grid");
     const empty = $("#library-empty-state");
@@ -986,8 +985,73 @@
       extList.appendChild(row);
     });
 
+    renderPlaylistView();
     renderDayNightView();
     renderHotkeysView();
+  }
+
+  function renderPlaylistView() {
+    if (!state.config) return;
+    const ext = state.config.extensions || {};
+    const lib = getLibrary();
+    const scope = ext.playlist_scope === "selected_only" ? "selected_only" : "all_library";
+    const selectedSet = new Set(ext.playlist_wallpaper_ids || []);
+    const validSelectedCount = lib.filter((w) => selectedSet.has(w.id)).length;
+
+    $("#ext-playlist-count").textContent = String(
+      scope === "selected_only" ? validSelectedCount : lib.length
+    );
+    $$("#playlist-scope-seg .seg-btn").forEach((b) =>
+      b.classList.toggle("active", b.dataset.plScope === scope)
+    );
+
+    const pickerSec = $("#playlist-picker-section");
+    if (!pickerSec) return;
+    pickerSec.style.display = scope === "selected_only" ? "block" : "none";
+    if (scope !== "selected_only") return;
+
+    $("#playlist-selected-summary").textContent = `已选 ${validSelectedCount} / ${lib.length} 份壁纸`;
+    const hint = $("#playlist-min-hint");
+    if (hint) hint.style.display = validSelectedCount < 2 ? "inline-flex" : "none";
+
+    const grid = $("#playlist-pick-grid");
+    if (!grid) return;
+    if (lib.length === 0) {
+      grid.innerHTML = `<div style="grid-column:1/-1;padding:28px 0;text-align:center;color:var(--text-secondary);font-size:13px;">本地壁纸库为空，请先在「我的壁纸」导入或从「发现壁纸」下载壁纸。</div>`;
+      return;
+    }
+
+    grid.innerHTML = "";
+    lib.forEach((wp) => {
+      const checked = selectedSet.has(wp.id);
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = `playlist-pick-card${checked ? " selected" : ""}`;
+      card.setAttribute("aria-pressed", checked ? "true" : "false");
+      card.innerHTML = `
+        <div class="playlist-pick-thumb">${buildLocalMediaPreviewHtml(wp)}</div>
+        <span class="playlist-pick-check" aria-hidden="true">✓</span>
+        <div class="playlist-pick-meta">
+          <span class="playlist-pick-title">${escapeHtml(wp.title)}</span>
+          <span class="playlist-pick-kind">${wp.kind === "video" ? "动态" : "静态"}</span>
+        </div>
+      `;
+      card.addEventListener("click", () => {
+        const curIds = new Set(state.config?.extensions?.playlist_wallpaper_ids || []);
+        if (curIds.has(wp.id)) {
+          curIds.delete(wp.id);
+        } else {
+          curIds.add(wp.id);
+        }
+        // 只保留本地库中真实存在的 ID，保持顺序整洁
+        const ordered = lib.filter((w) => curIds.has(w.id)).map((w) => w.id);
+        saveExtensionsPatch(
+          { playlist_wallpaper_ids: ordered },
+          curIds.has(wp.id) ? `已将「${wp.title}」加入轮播清单` : `已将「${wp.title}」移出轮播清单`
+        );
+      });
+      grid.appendChild(card);
+    });
   }
 
   function minutesToTimeStr(totalMinutes) {
@@ -1912,6 +1976,33 @@
     }
   });
 
+  $$("#playlist-scope-seg .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const scope = btn.dataset.plScope;
+      saveExtensionsPatch(
+        { playlist_scope: scope },
+        scope === "selected_only"
+          ? "已切换为仅轮播自选清单（请在下方勾选壁纸）"
+          : "已切换为轮播全部本地壁纸库"
+      );
+    });
+  });
+
+  $("#playlist-select-all-btn").addEventListener("click", () => {
+    const allIds = getLibrary().map((w) => w.id);
+    saveExtensionsPatch(
+      { playlist_scope: "selected_only", playlist_wallpaper_ids: allIds },
+      `已全选 ${allIds.length} 份壁纸加入轮播清单`
+    );
+  });
+
+  $("#playlist-clear-sel-btn").addEventListener("click", () => {
+    saveExtensionsPatch(
+      { playlist_scope: "selected_only", playlist_wallpaper_ids: [] },
+      "已清空自选轮播清单"
+    );
+  });
+
   // Day/Night Auto-Switch extension controls
   async function saveExtensionsPatch(patch, toastMsg) {
     if (!state.config) return;
@@ -2752,7 +2843,7 @@
   async function bootstrap() {
     try {
       const data = await invoke("bootstrap");
-      state.version = data.version || "0.7.2";
+      state.version = data.version || "0.7.3";
       state.platform = data.platform || "windows";
       state.isInstalledMode = Boolean(data.is_installed_mode);
       state.uninstallMode = data.uninstall_mode || "portable";

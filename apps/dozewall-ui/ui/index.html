@@ -341,10 +341,37 @@
               </div>
               <div class="plate-row">
                 <div class="row-text">
-                  <div class="row-title">随机顺序播放本地壁纸库</div>
-                  <div class="row-desc">当前已纳入 <span id="ext-playlist-count">0</span> 份本地壁纸；停用本扩展后侧栏入口自动隐藏</div>
+                  <div class="row-title">随机顺序播放</div>
+                  <div class="row-desc">当前已有 <span id="ext-playlist-count">0</span> 份壁纸参与轮播；停用本扩展后侧栏入口自动隐藏</div>
                 </div>
                 <label class="switch"><input type="checkbox" checked id="playlist-shuffle-toggle" /><span class="slider"></span></label>
+              </div>
+              <div class="plate-row">
+                <div class="row-text">
+                  <div class="row-title">轮播范围</div>
+                  <div class="row-desc">可轮播全部本地壁纸库，或只勾选其中几张精选壁纸参与轮换（全局快捷键“下一张”同步生效）</div>
+                </div>
+                <div class="segmented" id="playlist-scope-seg">
+                  <button class="seg-btn active" data-pl-scope="all_library">全部壁纸库</button>
+                  <button class="seg-btn" data-pl-scope="selected_only">仅自选清单</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="playlist-picker-section" style="display:none;">
+              <div class="group-heading"><span>选择参与轮播的壁纸</span></div>
+              <div class="plate">
+                <div class="playlist-pick-toolbar">
+                  <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+                    <span class="tabular" id="playlist-selected-summary" style="font-size:13px;font-weight:500;">已选 0 份壁纸</span>
+                    <span class="inline-pill" id="playlist-min-hint" style="display:none;">至少勾选 2 份开启自动轮换</span>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                    <button class="btn btn-soft" id="playlist-select-all-btn" type="button" style="height:28px;padding:0 10px;font-size:12px;">全选</button>
+                    <button class="btn btn-ghost" id="playlist-clear-sel-btn" type="button" style="height:28px;padding:0 10px;font-size:12px;">清空</button>
+                  </div>
+                </div>
+                <div class="playlist-pick-grid" id="playlist-pick-grid"></div>
               </div>
             </div>
           </section>
@@ -817,7 +844,7 @@
                 </div>
                 <div style="display:flex;align-items:center;gap:10px;">
                   <button class="btn btn-soft" id="reopen-onboarding-btn" style="height:28px;padding:0 10px;font-size:12px;">新手引导</button>
-                  <span class="tabular" id="app-version" style="font-size:12.5px;color:var(--text-tertiary);">v0.7.2</span>
+                  <span class="tabular" id="app-version" style="font-size:12.5px;color:var(--text-tertiary);">v0.7.3</span>
                 </div>
               </div>
               <div class="plate-row">

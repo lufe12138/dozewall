@@ -183,7 +183,7 @@ jobs:
               "version": app_version,
               "tag": tag_name,
               "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "notes": f"DozeWall {tag_name}：正式上线「日夜 / 深浅色自动切换壁纸」（跟随系统深浅色即时切换或按本地时间段切换，纯本地零联网免定位）与「全局快捷键控制」（默认关闭、双端系统内核托管热键、免 macOS 隐私权限、支持点击录制与冲突提示），扩展中心 4 项按需扩展全部完整闭环。",
+              "notes": f"DozeWall {tag_name}：定时轮播扩展新增「仅自选清单」范围模式与可视化缩略图多选卡片，支持只挑选几张精选壁纸参与轮换（全局快捷键“切换下一张”同步生效，删除本地壁纸自动清理失效引用）。",
               "release_url": f"https://github.com/{repo}/releases/tag/{tag_name}",
               "windows_x86_64": {
                   "installer_url": f"{release_base}/DozeWall-Setup-x86_64.exe",

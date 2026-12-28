@@ -121,6 +121,17 @@ pub struct WallpaperSourceConfig {
     pub builtin: bool,
 }
 
+/// 定时轮播范围模式：轮播全部本地壁纸库，或仅轮播用户勾选的精选清单。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistScope {
+    /// 轮播「我的壁纸」中的全部可用壁纸（向下兼容老配置默认行为）。
+    #[default]
+    AllLibrary,
+    /// 仅轮播用户在 `playlist_wallpaper_ids` 中主动勾选的壁纸。
+    SelectedOnly,
+}
+
 /// 日夜 / 深浅色自动切换壁纸的触发模式（纯本地零联网、零定位隐私）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -154,6 +165,12 @@ pub struct ExtensionPreferences {
     /// 是否随机顺序轮播。
     #[serde(default = "default_true")]
     pub playlist_shuffle: bool,
+    /// 轮播范围模式（全部本地库 或 仅轮播用户勾选的自选清单）。
+    #[serde(default)]
+    pub playlist_scope: PlaylistScope,
+    /// 自选轮播清单中的本地壁纸库条目 ID 列表（仅当 `playlist_scope = SelectedOnly` 时生效）。
+    #[serde(default)]
+    pub playlist_wallpaper_ids: Vec<String>,
     /// 全局快捷键控制扩展是否启用（默认关闭，开启后仅注册系统托管热键）。
     #[serde(default)]
     pub hotkeys_enabled: bool,
@@ -195,6 +212,8 @@ impl Default for ExtensionPreferences {
             playlist_enabled: false,
             playlist_interval_minutes: default_playlist_interval(),
             playlist_shuffle: true,
+            playlist_scope: PlaylistScope::default(),
+            playlist_wallpaper_ids: Vec::new(),
             hotkeys_enabled: false,
             hotkey_toggle_pause: default_hotkey_toggle_pause(),
             hotkey_next_wallpaper: default_hotkey_next_wallpaper(),
@@ -687,6 +706,8 @@ mod tests {
         assert!(!migrated.desktop_icons.double_click_toggle);
         assert!(migrated.desktop_icons.restore_on_exit);
         assert_eq!(migrated.extensions.daynight_mode, DayNightMode::SystemTheme);
+        assert_eq!(migrated.extensions.playlist_scope, PlaylistScope::AllLibrary);
+        assert!(migrated.extensions.playlist_wallpaper_ids.is_empty());
         assert_eq!(migrated.extensions.daynight_day_start_minutes, 420);
         assert_eq!(migrated.extensions.daynight_night_start_minutes, 1140);
         assert_eq!(
