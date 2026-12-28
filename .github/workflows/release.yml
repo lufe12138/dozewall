@@ -101,7 +101,7 @@ jobs:
             version = $appVersion
             tag = $tagName
             published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            notes = "DozeWall $tagName：修复 WebDAV 客户端发送 PROPFIND/MKCOL 扩展方法被 HTTP/1.1 拦截（protocol PROPFIND not valid for HTTP/1.1）的问题，并通过真实本地 HTTP/1.1 WebDAV 全链路测试。"
+            notes = "DozeWall $tagName：重构 WebDAV 云端同步界面——新增醒目的「双向同步 / 上传到云端 / 从云端下载」三大操作按钮，服务器配置保存后自动折叠并脱敏隐藏路径与账号，新增「开界面自动同步（10 分钟冷却）」与「改动 5 秒后自动增量上传」双开关（关窗继续保持零后台联网）。"
             release_url = "https://github.com/$repo/releases/tag/$tagName"
             windows_x86_64 = [ordered]@{
               installer_url = "$releaseBase/DozeWall-Setup-x86_64.exe"

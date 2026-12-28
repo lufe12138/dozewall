@@ -209,6 +209,12 @@ pub struct SyncPreferences {
     /// 从云端拉取同步后，是否自动把云端记录的主屏壁纸应用到本机主屏（默认关闭，保护多设备独立桌面）。
     #[serde(default)]
     pub auto_apply_primary_wallpaper: bool,
+    /// 打开管理界面时自动执行一次双向合并同步（带冷却保护，关闭窗口后零后台联网）。
+    #[serde(default = "default_true")]
+    pub auto_sync_on_open: bool,
+    /// 本机修改设置、壁纸源或导入/删除壁纸后，防抖延时自动增量上传到云端。
+    #[serde(default = "default_true")]
+    pub auto_push_on_change: bool,
     /// 最近一次同步完成的 Unix 秒级时间戳。
     #[serde(default)]
     pub last_sync_unix_secs: u64,
@@ -227,6 +233,8 @@ impl Default for SyncPreferences {
             sync_wallpapers: true,
             max_file_size_mb: default_sync_max_file_mb(),
             auto_apply_primary_wallpaper: false,
+            auto_sync_on_open: true,
+            auto_push_on_change: true,
             last_sync_unix_secs: 0,
             last_sync_summary: String::new(),
         }
@@ -560,6 +568,8 @@ mod tests {
         let migrated = AppConfig::load_from_path(&path).expect("load v1");
         assert_eq!(migrated.schema_version, CONFIG_SCHEMA_VERSION);
         assert!(migrated.ui.show_tray_icon);
+        assert!(migrated.sync.auto_sync_on_open);
+        assert!(migrated.sync.auto_push_on_change);
 
         // v3 下用户主动关闭托盘图标应严格保留，且自动补充必应每日 4K 源
         assert!(migrated

@@ -55,10 +55,12 @@ impl std::error::Error for SyncError {}
 pub enum SyncMode {
     /// 智能双向合并：拉取云端新增壁纸/源与较新配置，同时补齐上传本机新增内容。
     Bidirectional,
-    /// 以本机为准推送到云端。
+    /// 以本机为准覆盖推送到云端。
     PushOnly,
     /// 以云端为准拉取并合入本机。
     PullOnly,
+    /// 本地改动防抖自动增量上传：始终保留本机最新设置，并与云端已有壁纸/源清单并集保留，不触发意外下载。
+    AutoPush,
 }
 
 /// 实时推送给前端的同步进度事件。
@@ -148,9 +150,11 @@ where
     let mut downloaded_files = 0usize;
     let mut skipped_large_files = 0usize;
 
-    // 2. 合并设置与偏好（仅在开启 sync_settings 且非仅推送模式时吸纳云端设置）
+    let should_pull_remote = matches!(mode, SyncMode::Bidirectional | SyncMode::PullOnly);
+
+    // 2. 合并设置与偏好（仅双向同步或仅拉取时吸纳云端设置，自动上传与手动推送均以本机最新设置为准）
     if config.sync.sync_settings
-        && mode != SyncMode::PushOnly
+        && should_pull_remote
         && let Some(ref rb) = remote_bundle
         && let Some(ref remote_settings) = rb.settings
     {
@@ -164,7 +168,7 @@ where
 
     // 3. 合并动态壁纸源（按 ID 并集融合，不误删另一台设备自定义源）
     if config.sync.sync_sources
-        && mode != SyncMode::PushOnly
+        && should_pull_remote
         && let Some(ref rb) = remote_bundle
         && let Some(ref remote_sources) = rb.sources
     {
@@ -236,8 +240,8 @@ where
             });
         }
 
-        // 5. 下载本地缺失的云端壁纸到用户自定义的壁纸存储目录
-        if mode != SyncMode::PushOnly
+        // 5. 下载本地缺失的云端壁纸到用户自定义的壁纸存储目录（仅双向合并与手动下载触发）
+        if should_pull_remote
             && let Some(ref rb) = remote_bundle
             && let Some(ref remote_wallpapers) = rb.wallpapers
         {
@@ -382,7 +386,14 @@ where
                 remote_bundle.as_ref().and_then(|b| b.settings.clone())
             },
             sources: if config.sync.sync_sources {
-                Some(config.sources.clone())
+                if mode == SyncMode::AutoPush
+                    && let Some(ref remote_sources) =
+                        remote_bundle.as_ref().and_then(|b| b.sources.clone())
+                {
+                    Some(merge_sources_union(&config.sources, remote_sources, false))
+                } else {
+                    Some(config.sources.clone())
+                }
             } else {
                 remote_bundle.as_ref().and_then(|b| b.sources.clone())
             },
@@ -400,7 +411,7 @@ where
     }
 
     let suggested_primary_wallpaper_id = if config.sync.auto_apply_primary_wallpaper
-        && mode != SyncMode::PushOnly
+        && should_pull_remote
         && let Some(ref target_sha) = remote_bundle
             .as_ref()
             .and_then(|b| b.primary_wallpaper_sha256.clone())
@@ -428,7 +439,13 @@ where
         parts.push(format!("跳过 {skipped_large_files} 份超大文件"));
     }
     if parts.is_empty() {
-        parts.push("两端配置与壁纸已是最新一致".to_string());
+        let fallback = match mode {
+            SyncMode::PushOnly => "已将本机配置与壁纸清单上传至云端",
+            SyncMode::AutoPush => "已自动将最新改动增量上传至云端",
+            SyncMode::PullOnly => "云端配置与壁纸均已是最新，无需下载",
+            SyncMode::Bidirectional => "两端配置与壁纸已是最新一致",
+        };
+        parts.push(fallback.to_string());
     }
     let summary = parts.join(" · ");
 
@@ -476,5 +493,20 @@ fn mime_for_sync_path(path: &Path) -> &'static str {
         Some("webp") => "image/webp",
         Some("bmp") => "image/bmp",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_mode_serializes_as_snake_case_for_ui_rpc() {
+        assert_eq!(serde_json::to_string(&SyncMode::Bidirectional).unwrap(), "\"bidirectional\"");
+        assert_eq!(serde_json::to_string(&SyncMode::PushOnly).unwrap(), "\"push_only\"");
+        assert_eq!(serde_json::to_string(&SyncMode::PullOnly).unwrap(), "\"pull_only\"");
+        assert_eq!(serde_json::to_string(&SyncMode::AutoPush).unwrap(), "\"auto_push\"");
+        let parsed: SyncMode = serde_json::from_str("\"auto_push\"").unwrap();
+        assert_eq!(parsed, SyncMode::AutoPush);
     }
 }
