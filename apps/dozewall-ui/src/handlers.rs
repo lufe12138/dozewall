@@ -1024,24 +1024,31 @@ fn resolve_webdav_account(
     username_override: Option<&str>,
     password_override: Option<&str>,
 ) -> Result<WebDavAccount, String> {
-    let url = endpoint_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&cfg.sync.endpoint_url);
-    let user = username_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&cfg.sync.username);
+    // 只有未传字段（None）时才回退到已保存配置；前端显式传入当前输入框内容（含空串）时直接按用户输入校验
+    let raw_url = match endpoint_override {
+        Some(v) => v.trim(),
+        None => cfg.sync.endpoint_url.trim(),
+    };
+    let norm_url = normalize_webdav_folder_url(raw_url).map_err(|e| e.to_string())?;
+
+    let user = match username_override {
+        Some(v) => v.trim(),
+        None => cfg.sync.username.trim(),
+    };
+    if user.is_empty() {
+        return Err("请填写 WebDAV 用户名".to_string());
+    }
+
     let pwd = match password_override.filter(|p| !p.is_empty()) {
         Some(p) => p.to_string(),
         None => load_secret(WEBDAV_CREDENTIAL_TARGET)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| {
-                "尚未保存 WebDAV 密码，请填写应用专用密码并保存（密码仅存放在系统凭据管理器）"
+                "请填写 WebDAV 密码（坚果云等网盘需填写应用专用密码；若此前已保存则可留空）"
                     .to_string()
             })?,
     };
-    WebDavAccount::new(url, user, &pwd).map_err(|e| e.to_string())
+    WebDavAccount::new(&norm_url, user, &pwd).map_err(|e| e.to_string())
 }
 
 fn handle_test_webdav_connection(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResponse {
@@ -1061,9 +1068,10 @@ fn handle_test_webdav_connection(state: &UiAppState, req: &UiRpcRequest) -> UiRp
         Ok(acc) => acc,
         Err(err) => return UiRpcResponse::err(req.id, err),
     };
+    let tested_url = account.base_url.clone();
 
     match test_webdav_account(account) {
-        Ok(()) => UiRpcResponse::ok(req.id, json!({ "ok": true })),
+        Ok(()) => UiRpcResponse::ok(req.id, json!({ "ok": true, "endpoint_url": tested_url })),
         Err(err) => UiRpcResponse::err(req.id, err.to_string()),
     }
 }
@@ -1100,14 +1108,9 @@ fn handle_run_webdav_sync(
         Err(err) => return UiRpcResponse::err(req.id, err),
     };
 
-    // 若用户在输入框临时改了地址或账号/密码，先顺手持久化（密码进系统凭据管理器）
-    if let Some(ref pwd) = payload.password
-        && !pwd.is_empty()
-    {
-        let _ = save_secret(WEBDAV_CREDENTIAL_TARGET, &account.username, pwd);
-    }
     working_cfg.sync.endpoint_url = account.base_url.clone();
     working_cfg.sync.username = account.username.clone();
+    let account_user = account.username.clone();
 
     let report = match run_webdav_sync(account, &mut working_cfg, payload.mode, |progress| {
         let _ = proxy.send_event(UiHostEvent::Push(UiPushEvent {
@@ -1118,6 +1121,13 @@ fn handle_run_webdav_sync(
         Ok(r) => r,
         Err(err) => return UiRpcResponse::err(req.id, err.to_string()),
     };
+
+    // 仅在同步验证成功后才把本次新输入的密码持久化到系统凭据管理器，避免输错时覆盖原有效密码
+    if let Some(ref pwd) = payload.password
+        && !pwd.is_empty()
+    {
+        let _ = save_secret(WEBDAV_CREDENTIAL_TARGET, &account_user, pwd);
+    }
 
     let saved_cfg = match state.update_config(|c| {
         *c = working_cfg.clone();

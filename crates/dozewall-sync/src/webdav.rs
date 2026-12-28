@@ -63,12 +63,49 @@ impl WebDavAccount {
 
     pub fn resolve_url(&self, rel_path: &str) -> String {
         let trimmed = rel_path.trim_start_matches('/');
-        if trimmed.is_empty() {
+        let raw = if trimmed.is_empty() {
             self.base_url.clone()
         } else {
             format!("{}{trimmed}", self.base_url)
+        };
+        percent_encode_non_ascii_url(&raw)
+    }
+}
+
+/// 将 URL 中的非 ASCII 字节（例如中文 WebDAV 文件夹名）转为百分号编码，保留已有 ASCII 与 `%XX`。
+fn percent_encode_non_ascii_url(url: &str) -> String {
+    if url.is_ascii() {
+        return url.to_string();
+    }
+    let mut out = String::with_capacity(url.len() + 16);
+    for &b in url.as_bytes() {
+        if b.is_ascii() {
+            out.push(b as char);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
         }
     }
+    out
+}
+
+/// 将底层网络/TLS 传输异常翻译为可读中文，同时保留原始错误细节以便准确排障。
+fn format_transport_error(context: &str, err: &ureq::Error) -> SyncError {
+    let reason = match err {
+        ureq::Error::Timeout(_) => format!("请求超时，请检查网络、代理或服务器是否可达（{err}）"),
+        ureq::Error::HostNotFound => {
+            format!("无法解析服务器域名，请检查 WebDAV 地址拼写或网络连接（{err}）")
+        }
+        ureq::Error::ConnectionFailed => {
+            format!("无法连接到服务器，请确认地址、端口及服务已开启（{err}）")
+        }
+        ureq::Error::Tls(_) => format!("HTTPS 证书校验失败（{err}）"),
+        ureq::Error::BadUri(_) => format!("WebDAV 地址格式无效（{err}）"),
+        _ => err.to_string(),
+    };
+    SyncError::new(format!("{context}：{reason}"))
 }
 
 /// 校验并规范化 WebDAV 文件夹地址（允许 `https://` 与局域网 `http://` NAS，自动补齐末尾 `/`）。
@@ -140,11 +177,12 @@ impl WebDavClient {
     /// 测试 WebDAV 凭据和目录连通性；若目标子目录尚未创建则自动尝试 `MKCOL` 创建。
     pub fn test_connection(&self) -> Result<(), SyncError> {
         let auth = self.account.basic_auth_header();
+        let target_url = self.account.resolve_url("");
         let propfind_body =
             r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#;
         let req = ureq::http::Request::builder()
             .method("PROPFIND")
-            .uri(&self.account.base_url)
+            .uri(&target_url)
             .header("Authorization", &auth)
             .header("Depth", "0")
             .header("Content-Type", "application/xml; charset=utf-8")
@@ -154,20 +192,55 @@ impl WebDavClient {
         let resp = self
             .meta_agent
             .run(req)
-            .map_err(|e| SyncError::new(format!("连接 WebDAV 服务器失败: {e}")))?;
+            .map_err(|e| format_transport_error("连接 WebDAV 服务器失败", &e))?;
         let status = resp.status().as_u16();
         match status {
             200..=299 => Ok(()),
             404 => {
-                // 目标目录尚未建立，自动尝试创建该同步目录
-                self.ensure_collection("")?;
+                // 目标目录尚未建立，严格尝试创建该同步目录（不把 405/301 误判为成功）
+                self.create_collection_strict("")?;
                 Ok(())
             }
-            405 => {
-                // 极少数轻量 WebDAV 服务只认 GET/HEAD/MKCOL
-                self.ensure_collection("")
+            300..=399 => {
+                let location = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(loc) = location {
+                    Err(SyncError::new(format!(
+                        "WebDAV 连接验证失败：服务器返回跳转（HTTP {status} -> {loc}），请核对并填写跳转后的完整地址"
+                    )))
+                } else {
+                    Err(map_webdav_status_error(status, "WebDAV 连接验证失败"))
+                }
             }
             other => Err(map_webdav_status_error(other, "WebDAV 连接验证失败")),
+        }
+    }
+
+    /// 严格新建目录（仅 2xx 视为成功，避免把非 WebDAV 站点的 405 误判为“目录已存在”）。
+    fn create_collection_strict(&self, rel_dir: &str) -> Result<(), SyncError> {
+        let mut url = self.account.resolve_url(rel_dir);
+        if !url.ends_with('/') {
+            url.push('/');
+        }
+        let req = ureq::http::Request::builder()
+            .method("MKCOL")
+            .uri(&url)
+            .header("Authorization", self.account.basic_auth_header())
+            .body(())
+            .map_err(|e| SyncError::new(format!("构造创建目录请求失败: {e}")))?;
+
+        let resp = self
+            .meta_agent
+            .run(req)
+            .map_err(|e| format_transport_error("创建 WebDAV 目录失败", &e))?;
+        let status = resp.status().as_u16();
+        match status {
+            200..=299 => Ok(()),
+            other => Err(map_webdav_status_error(other, "创建云端同步目录失败")),
         }
     }
 
@@ -187,7 +260,7 @@ impl WebDavClient {
         let resp = self
             .meta_agent
             .run(req)
-            .map_err(|e| SyncError::new(format!("创建 WebDAV 目录失败: {e}")))?;
+            .map_err(|e| format_transport_error("创建 WebDAV 目录失败", &e))?;
         let status = resp.status().as_u16();
         match status {
             200..=299 | 405 | 301 => Ok(()),
@@ -208,7 +281,7 @@ impl WebDavClient {
         let resp = self
             .meta_agent
             .run(req)
-            .map_err(|e| SyncError::new(format!("检查云端文件状态失败: {e}")))?;
+            .map_err(|e| format_transport_error("检查云端文件状态失败", &e))?;
         let status = resp.status().as_u16();
         match status {
             200..=299 => Ok(true),
@@ -230,7 +303,7 @@ impl WebDavClient {
         let resp = self
             .meta_agent
             .run(req)
-            .map_err(|e| SyncError::new(format!("读取云端同步清单失败: {e}")))?;
+            .map_err(|e| format_transport_error("读取云端同步清单失败", &e))?;
         let status = resp.status().as_u16();
         match status {
             200..=299 => {
@@ -269,7 +342,7 @@ impl WebDavClient {
         let resp = self
             .meta_agent
             .run(req)
-            .map_err(|e| SyncError::new(format!("上传云端同步清单失败: {e}")))?;
+            .map_err(|e| format_transport_error("上传云端同步清单失败", &e))?;
         let status = resp.status().as_u16();
         match status {
             200..=299 => Ok(()),
@@ -304,7 +377,7 @@ impl WebDavClient {
         let resp = self
             .transfer_agent
             .run(req)
-            .map_err(|e| SyncError::new(format!("上传壁纸到 WebDAV 失败: {e}")))?;
+            .map_err(|e| format_transport_error("上传壁纸到 WebDAV 失败", &e))?;
         let status = resp.status().as_u16();
         match status {
             200..=299 => Ok(len),
@@ -336,7 +409,7 @@ impl WebDavClient {
         let resp = self
             .transfer_agent
             .run(req)
-            .map_err(|e| SyncError::new(format!("从 WebDAV 下载壁纸失败: {e}")))?;
+            .map_err(|e| format_transport_error("从 WebDAV 下载壁纸失败", &e))?;
         let status = resp.status().as_u16();
         if !(200..=299).contains(&status) {
             return Err(map_webdav_status_error(status, "下载云端壁纸失败"));
@@ -445,7 +518,28 @@ mod tests {
     fn maps_common_webdav_errors_to_helpful_messages() {
         let e401 = map_webdav_status_error(401, "测试").message;
         assert!(e401.contains("应用专用密码"));
+        let e405 = map_webdav_status_error(405, "测试").message;
+        assert!(e405.contains("非普通网页链接"));
         let e507 = map_webdav_status_error(507, "上传").message;
         assert!(e507.contains("空间不足"));
+    }
+
+    #[test]
+    fn percent_encodes_non_ascii_webdav_paths() {
+        let acc = WebDavAccount::new(
+            "https://dav.jianguoyun.com/dav/我的壁纸",
+            "alice@example.com",
+            "token",
+        )
+        .unwrap();
+        assert_eq!(acc.base_url, "https://dav.jianguoyun.com/dav/我的壁纸/");
+        assert_eq!(
+            acc.resolve_url(""),
+            "https://dav.jianguoyun.com/dav/%E6%88%91%E7%9A%84%E5%A3%81%E7%BA%B8/"
+        );
+        assert_eq!(
+            acc.resolve_url("manifest.json"),
+            "https://dav.jianguoyun.com/dav/%E6%88%91%E7%9A%84%E5%A3%81%E7%BA%B8/manifest.json"
+        );
     }
 }

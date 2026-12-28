@@ -69,6 +69,7 @@
     syncRunning: false,
     syncTesting: false,
     syncProgress: null,
+    syncFeedback: null,
     selectedDisplayId: null,
     libraryFilter: "all",
     libraryQuery: "",
@@ -993,14 +994,22 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
+  function hydrateSyncFormInputs() {
+    if (!state.config) return;
+    const sync = state.config.sync || {};
+    $("#sync-endpoint-input").value = sync.endpoint_url || "";
+    $("#sync-user-input").value = sync.username || "";
+  }
+
+  function hydrateUpdateManifestInput() {
+    if (!state.config) return;
+    const upd = state.config.updates || {};
+    $("#update-manifest-input").value = upd.manifest_url || state.defaultManifestUrl || "";
+  }
+
   function renderSyncView() {
     if (!state.config) return;
     const sync = state.config.sync || {};
-
-    const epInput = $("#sync-endpoint-input");
-    const userInput = $("#sync-user-input");
-    if (document.activeElement !== epInput) epInput.value = sync.endpoint_url || "";
-    if (document.activeElement !== userInput) userInput.value = sync.username || "";
 
     $("#sync-cred-pill").style.display = state.hasSyncPassword ? "inline-flex" : "none";
     $("#sync-clear-pwd-btn").style.display = state.hasSyncPassword ? "inline-flex" : "none";
@@ -1027,6 +1036,18 @@
       $("#sync-status-title").textContent = "尚未配置 WebDAV 服务器";
       $("#sync-status-desc").textContent =
         "支持坚果云、Alist、Nextcloud、群晖/威联通 NAS；壁纸按 SHA-256 指纹去重增量同步";
+    }
+
+    const feedbackEl = $("#sync-feedback-banner");
+    if (feedbackEl) {
+      if (state.syncFeedback && state.syncFeedback.message) {
+        const tone = state.syncFeedback.tone || "info";
+        feedbackEl.className = `sync-feedback-banner visible ${tone}`;
+        feedbackEl.textContent = state.syncFeedback.message;
+      } else {
+        feedbackEl.className = "sync-feedback-banner";
+        feedbackEl.textContent = "";
+      }
     }
 
     const busy = state.syncRunning || state.syncTesting;
@@ -1056,10 +1077,6 @@
       ? "安装版 · 支持静默升级"
       : "绿色版 · 支持向导升级";
     $("#auto-update-toggle").checked = upd.auto_check_on_open !== false;
-    const manifestInput = $("#update-manifest-input");
-    if (document.activeElement !== manifestInput) {
-      manifestInput.value = upd.manifest_url || state.defaultManifestUrl || "";
-    }
 
     const checkBtn = $("#check-update-btn");
     checkBtn.disabled = state.updateChecking || state.updateInstalling;
@@ -1119,11 +1136,11 @@
 
   async function runUpdateCheck(manual = true) {
     if (state.updateChecking || state.updateInstalling) return;
+    const customUrl = $("#update-manifest-input")?.value?.trim() || "";
     state.updateChecking = true;
     state.updateError = null;
     renderUpdateSection();
     try {
-      const customUrl = $("#update-manifest-input")?.value?.trim() || "";
       const res = await invoke("check_updates", {
         manifest_url: customUrl || null,
       });
@@ -1715,12 +1732,10 @@
   });
 
   // WebDAV Cloud Sync event bindings
-  function collectSyncFormDraft() {
+  function collectSyncOptionsFromUi() {
     const base = state.config?.sync || {};
     return {
       ...base,
-      endpoint_url: $("#sync-endpoint-input").value.trim(),
-      username: $("#sync-user-input").value.trim(),
       sync_settings: $("#sync-opt-settings").checked,
       sync_sources: $("#sync-opt-sources").checked,
       sync_wallpapers: $("#sync-opt-wallpapers").checked,
@@ -1728,9 +1743,15 @@
     };
   }
 
-  async function persistSyncConfig(extraPatch = {}, toastMsg = null) {
-    const nextSync = { ...collectSyncFormDraft(), ...extraPatch };
+  async function saveSyncServerConfig() {
+    const endpointUrl = $("#sync-endpoint-input").value.trim();
+    const username = $("#sync-user-input").value.trim();
     const pwd = $("#sync-pass-input").value;
+    const nextSync = {
+      ...collectSyncOptionsFromUi(),
+      endpoint_url: endpointUrl,
+      username,
+    };
     try {
       const res = await invoke("save_sync_config", {
         sync: nextSync,
@@ -1740,33 +1761,60 @@
       if (typeof res?.has_sync_password === "boolean") {
         state.hasSyncPassword = res.has_sync_password;
       }
+      // 保存成功后仅清空敏感密码框；地址与用户名按规范化结果保留可见
+      hydrateSyncFormInputs();
       if (pwd) $("#sync-pass-input").value = "";
+      const msg = pwd
+        ? "服务器配置已保存，敏感密码已加密存入系统凭据库并从输入框移除。"
+        : "WebDAV 服务器配置已保存。";
+      state.syncFeedback = { tone: "ok", message: msg };
       renderGeneralView();
-      if (toastMsg) showToast(toastMsg);
+      showToast(msg);
     } catch (err) {
+      // 保存失败时不清空任何用户输入，原样保留并清晰展示错误原因
+      state.syncFeedback = { tone: "err", message: `保存失败：${err.message}` };
+      renderSyncView();
       showToast(`保存同步配置失败：${err.message}`);
     }
   }
 
-  $("#sync-save-btn").addEventListener("click", () =>
-    persistSyncConfig({}, "WebDAV 同步配置已保存（密码已加密存入系统凭据库）")
-  );
+  async function saveSyncOptions(extraPatch = {}, toastMsg = null) {
+    // 切换同步内容开关或体积上限时，不改动、不清空服务器表单中的未保存草稿与密码
+    const nextSync = { ...collectSyncOptionsFromUi(), ...extraPatch };
+    try {
+      const res = await invoke("save_sync_config", {
+        sync: nextSync,
+        password: null,
+      });
+      if (res?.config) state.config = res.config;
+      if (typeof res?.has_sync_password === "boolean") {
+        state.hasSyncPassword = res.has_sync_password;
+      }
+      renderGeneralView();
+      if (toastMsg) showToast(toastMsg);
+    } catch (err) {
+      renderSyncView();
+      showToast(`保存同步选项失败：${err.message}`);
+    }
+  }
+
+  $("#sync-save-btn").addEventListener("click", () => saveSyncServerConfig());
   $("#sync-opt-settings").addEventListener("change", () =>
-    persistSyncConfig({}, "已更新同步内容选项")
+    saveSyncOptions({}, "已更新同步内容选项")
   );
   $("#sync-opt-sources").addEventListener("change", () =>
-    persistSyncConfig({}, "已更新同步内容选项")
+    saveSyncOptions({}, "已更新同步内容选项")
   );
   $("#sync-opt-wallpapers").addEventListener("change", () =>
-    persistSyncConfig({}, "已更新同步内容选项")
+    saveSyncOptions({}, "已更新同步内容选项")
   );
   $("#sync-opt-auto-apply").addEventListener("change", () =>
-    persistSyncConfig({}, "已更新同步后应用偏好")
+    saveSyncOptions({}, "已更新同步后应用偏好")
   );
   $$("#sync-max-mb-seg .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const mb = Number(btn.dataset.maxmb);
-      persistSyncConfig(
+      saveSyncOptions(
         { max_file_size_mb: mb },
         mb === 0 ? "已设为不限制单文件同步体积" : `单文件同步上限已设为 ${mb} MB`
       );
@@ -1778,25 +1826,43 @@
       await invoke("clear_sync_password");
       state.hasSyncPassword = false;
       $("#sync-pass-input").value = "";
+      state.syncFeedback = { tone: "info", message: "已从系统凭据管理器清除已保存的 WebDAV 密码。" };
       renderSyncView();
       showToast("已从系统凭据管理器清除 WebDAV 密码");
     } catch (err) {
+      state.syncFeedback = { tone: "err", message: `清除密码失败：${err.message}` };
+      renderSyncView();
       showToast(`清除密码失败：${err.message}`);
     }
   });
 
   $("#sync-test-btn").addEventListener("click", async () => {
     if (state.syncTesting || state.syncRunning) return;
+    // 先读取用户输入，绝不因重新渲染清空任何输入框；测试全过程保留用户输入内容
+    const endpointUrl = $("#sync-endpoint-input").value.trim();
+    const username = $("#sync-user-input").value.trim();
+    const password = $("#sync-pass-input").value;
+
     state.syncTesting = true;
+    state.syncFeedback = {
+      tone: "info",
+      message: "正在连接 WebDAV 服务器并验证账号与目录权限...",
+    };
     renderSyncView();
     try {
-      await invoke("test_webdav_connection", {
-        endpoint_url: $("#sync-endpoint-input").value.trim() || null,
-        username: $("#sync-user-input").value.trim() || null,
-        password: $("#sync-pass-input").value || null,
+      const res = await invoke("test_webdav_connection", {
+        endpoint_url: endpointUrl,
+        username,
+        password: password || null,
       });
-      showToast("WebDAV 服务器连接成功，目录可正常读写！");
+      const verifiedUrl = res?.endpoint_url || endpointUrl;
+      state.syncFeedback = {
+        tone: "ok",
+        message: `连接成功：已验证 ${verifiedUrl} 可正常访问。点击右侧「保存服务器配置」即可保存（敏感密码会加密存入系统凭据库并自动清空密码框）。`,
+      };
+      showToast("WebDAV 服务器连接成功！");
     } catch (err) {
+      state.syncFeedback = { tone: "err", message: `连接测试失败：${err.message}` };
       showToast(err.message);
     } finally {
       state.syncTesting = false;
@@ -1806,15 +1872,20 @@
 
   async function triggerWebDavSync(mode) {
     if (state.syncRunning || state.syncTesting) return;
+    const endpointUrl = $("#sync-endpoint-input").value.trim();
+    const username = $("#sync-user-input").value.trim();
+    const password = $("#sync-pass-input").value;
+
     state.syncRunning = true;
+    state.syncFeedback = null;
     state.syncProgress = { stage: "connecting", detail: "正在连接 WebDAV...", percent: 5 };
     renderSyncView();
     try {
       const res = await invoke("run_webdav_sync", {
         mode,
-        endpoint_url: $("#sync-endpoint-input").value.trim() || null,
-        username: $("#sync-user-input").value.trim() || null,
-        password: $("#sync-pass-input").value || null,
+        endpoint_url: endpointUrl,
+        username,
+        password: password || null,
       });
       if (res?.config) state.config = res.config;
       if (typeof res?.wallpapers_bytes === "number") state.wallpapersBytes = res.wallpapers_bytes;
@@ -1822,11 +1893,17 @@
         state.hasSyncPassword = res.has_sync_password;
       }
       if (res?.diagnostics) state.diagnostics = res.diagnostics;
-      $("#sync-pass-input").value = "";
+      // 同步成功后已持久化地址/账号与密码，仅清空敏感密码框
+      hydrateSyncFormInputs();
+      if (password) $("#sync-pass-input").value = "";
       state.discoverLoadedOnce = false;
+      const summary = res?.report?.summary || "两端已保持一致";
+      state.syncFeedback = { tone: "ok", message: `同步完成：${summary}` };
       renderAll();
-      showToast(`同步完成：${res?.report?.summary || "两端已保持一致"}`);
+      showToast(`同步完成：${summary}`);
     } catch (err) {
+      // 同步失败时不清空任何输入内容，方便用户对照报错修改
+      state.syncFeedback = { tone: "err", message: `同步失败：${err.message}` };
       showToast(`同步失败：${err.message}`);
     } finally {
       state.syncRunning = false;
@@ -1865,6 +1942,7 @@
     try {
       const res = await invoke("update_update_preferences", nextUpd);
       if (res?.config) state.config = res.config;
+      hydrateUpdateManifestInput();
       renderUpdateSection();
       showToast("已保存远程更新清单地址");
     } catch (err) {
@@ -1877,6 +1955,7 @@
     try {
       const res = await invoke("update_update_preferences", nextUpd);
       if (res?.config) state.config = res.config;
+      hydrateUpdateManifestInput();
       renderUpdateSection();
       showToast("已恢复默认 GitHub Releases 更新源");
     } catch (err) {
@@ -1958,6 +2037,8 @@
       state.daemonOnline = Boolean(data.daemon_online);
       state.diagnostics = data.diagnostics || null;
       syncDraftFromSelectedDisplay();
+      hydrateSyncFormInputs();
+      hydrateUpdateManifestInput();
       renderAll();
 
       if (state.config && !state.config.onboarding_completed) {
