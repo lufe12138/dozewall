@@ -479,6 +479,7 @@ fn build_webdav_agent(timeout: Duration) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .tls_config(tls_config)
         .proxy(ureq::Proxy::try_from_env())
+        .allow_non_standard_methods(true)
         .max_redirects(0)
         .http_status_as_error(false)
         .timeout_global(Some(timeout))
@@ -541,5 +542,182 @@ mod tests {
             acc.resolve_url("manifest.json"),
             "https://dav.jianguoyun.com/dav/%E6%88%91%E7%9A%84%E5%A3%81%E7%BA%B8/manifest.json"
         );
+    }
+
+    /// 启动一个真实本地 HTTP/1.1 模拟 WebDAV 服务器，端到端验证 PROPFIND/MKCOL/PUT/HEAD/GET 协议帧。
+    fn spawn_mock_webdav_server<F>(max_requests: usize, handler: F) -> (String, std::thread::JoinHandle<Vec<String>>)
+    where
+        F: Fn(&str, &str, &str, &[u8]) -> (u16, &'static str, Vec<u8>) + Send + 'static,
+    {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = std::thread::spawn(move || {
+            let mut seen_methods = Vec::new();
+            for _ in 0..max_requests {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let parts: Vec<&str> = req_line.split_whitespace().collect();
+                let method = parts.first().copied().unwrap_or("").to_string();
+                let path = parts.get(1).copied().unwrap_or("/").to_string();
+                seen_methods.push(format!("{method} {path}"));
+
+                let mut content_len: usize = 0;
+                let mut auth_header = String::new();
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap_or(0);
+                    if n == 0 || line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        let key = k.trim().to_ascii_lowercase();
+                        let val = v.trim();
+                        if key == "content-length" {
+                            content_len = val.parse().unwrap_or(0);
+                        } else if key == "authorization" {
+                            auth_header = val.to_string();
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 {
+                    let _ = std::io::Read::read_exact(&mut reader, &mut body);
+                }
+
+                let (status, reason, resp_body) = handler(&method, &path, &auth_header, &body);
+                let header = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                if !resp_body.is_empty() {
+                    let _ = stream.write_all(&resp_body);
+                }
+                let _ = stream.flush();
+            }
+            seen_methods
+        });
+        (format!("http://127.0.0.1:{}/dav/DozeWall/", addr.port()), handle)
+    }
+
+    #[test]
+    fn real_http11_webdav_roundtrip_supports_propfind_mkcol_put_head_get_and_streams() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let folder_created = Arc::new(Mutex::new(false));
+        let store_srv = Arc::clone(&store);
+        let folder_srv = Arc::clone(&folder_created);
+
+        // 依次覆盖：PROPFIND(404) -> MKCOL(201) -> MKCOL subdir(405) -> PUT manifest -> HEAD -> GET -> PUT file stream -> GET verified
+        let (base_url, server) = spawn_mock_webdav_server(8, move |method, path, auth, body| {
+            assert!(auth.starts_with("Basic "), "missing Basic auth header");
+            match method {
+                "PROPFIND" => {
+                    let exists = *folder_srv.lock().unwrap();
+                    if exists {
+                        (207, "Multi-Status", b"<d:multistatus/>".to_vec())
+                    } else {
+                        (404, "Not Found", Vec::new())
+                    }
+                }
+                "MKCOL" => {
+                    if path.ends_with("/wallpapers/") {
+                        (405, "Method Not Allowed", Vec::new())
+                    } else {
+                        *folder_srv.lock().unwrap() = true;
+                        (201, "Created", Vec::new())
+                    }
+                }
+                "PUT" => {
+                    store_srv
+                        .lock()
+                        .unwrap()
+                        .insert(path.to_string(), body.to_vec());
+                    (201, "Created", Vec::new())
+                }
+                "HEAD" => {
+                    if store_srv.lock().unwrap().contains_key(path) {
+                        (200, "OK", Vec::new())
+                    } else {
+                        (404, "Not Found", Vec::new())
+                    }
+                }
+                "GET" => {
+                    if let Some(data) = store_srv.lock().unwrap().get(path) {
+                        (200, "OK", data.clone())
+                    } else {
+                        (404, "Not Found", Vec::new())
+                    }
+                }
+                _ => (405, "Method Not Allowed", Vec::new()),
+            }
+        });
+
+        let account = WebDavAccount::new(&base_url, "tester", "app-pass").unwrap();
+        let client = WebDavClient::new(account);
+
+        // 1. PROPFIND 返回 404 时自动发 MKCOL 创建目录并成功
+        client.test_connection().expect("PROPFIND -> MKCOL should succeed");
+        // 2. 子目录已存在（405）视为幂等成功
+        client.ensure_collection("wallpapers").expect("existing subdir MKCOL 405 ok");
+        // 3. 清单 PUT / HEAD / GET 全链路
+        client
+            .put_bytes("manifest.json", br#"{"version":1}"#, "application/json")
+            .expect("PUT manifest");
+        assert!(client.exists("manifest.json").expect("HEAD manifest"));
+        assert_eq!(
+            client.get_bytes("manifest.json", 1024).expect("GET manifest"),
+            Some(br#"{"version":1}"#.to_vec())
+        );
+
+        // 4. 文件流式上传与 SHA-256 校验下载
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "dozewall-webdav-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let src_file = tmp_dir.join("src.jpg");
+        let dst_file = tmp_dir.join("dst.jpg");
+        let payload = b"fake-4k-wallpaper-binary-bytes-dozewall";
+        fs::write(&src_file, payload).unwrap();
+        let expected_sha = encode_hex_lower(&Sha256::digest(payload));
+
+        let uploaded = client
+            .upload_file_stream("wallpapers/sample.jpg", &src_file, "image/jpeg")
+            .expect("streaming PUT");
+        assert_eq!(uploaded, payload.len() as u64);
+
+        let downloaded = client
+            .download_file_verified("wallpapers/sample.jpg", &dst_file, &expected_sha, 1024)
+            .expect("verified GET");
+        assert_eq!(downloaded, payload.len() as u64);
+        assert_eq!(fs::read(&dst_file).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let methods = server.join().expect("server thread");
+        assert_eq!(methods[0], "PROPFIND /dav/DozeWall/");
+        assert_eq!(methods[1], "MKCOL /dav/DozeWall/");
+    }
+
+    #[test]
+    fn test_connection_rejects_non_webdav_405_without_false_positive() {
+        let (base_url, server) = spawn_mock_webdav_server(1, |method, _path, _auth, _body| {
+            assert_eq!(method, "PROPFIND");
+            (405, "Method Not Allowed", Vec::new())
+        });
+        let account = WebDavAccount::new(&base_url, "tester", "app-pass").unwrap();
+        let client = WebDavClient::new(account);
+        let err = client.test_connection().unwrap_err();
+        assert!(err.message.contains("非普通网页链接"));
+        let _ = server.join();
     }
 }
