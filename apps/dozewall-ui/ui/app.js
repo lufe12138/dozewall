@@ -57,7 +57,7 @@
   // ==================== Live Application State ====================
   const state = {
     activeView: "library",
-    version: "0.7.3",
+    version: "0.7.4",
     platform: "windows",
     isInstalledMode: false,
     uninstallMode: "portable",
@@ -2843,7 +2843,7 @@
   async function bootstrap() {
     try {
       const data = await invoke("bootstrap");
-      state.version = data.version || "0.7.3";
+      state.version = data.version || "0.7.4";
       state.platform = data.platform || "windows";
       state.isInstalledMode = Boolean(data.is_installed_mode);
       state.uninstallMode = data.uninstall_mode || "portable";

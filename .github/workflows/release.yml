@@ -183,7 +183,7 @@ jobs:
               "version": app_version,
               "tag": tag_name,
               "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "notes": f"DozeWall {tag_name}：定时轮播扩展新增「仅自选清单」范围模式与可视化缩略图多选卡片，支持只挑选几张精选壁纸参与轮换（全局快捷键“切换下一张”同步生效，删除本地壁纸自动清理失效引用）。",
+              "notes": f"DozeWall {tag_name}：修复侧栏「全局快捷键」图标在浅色外观下缺少紫色背景底色显示为纯白的问题，补全侧栏图标配色一致性。",
               "release_url": f"https://github.com/{repo}/releases/tag/{tag_name}",
               "windows_x86_64": {
                   "installer_url": f"{release_base}/DozeWall-Setup-x86_64.exe",

@@ -183,6 +183,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
 .ic-teal   { background: #00A5A8; }
 .ic-green  { background: #28A745; }
 .ic-amber  { background: #E68619; }
+.ic-purple { background: #8B5CF6; }
 .ic-slate  { background: #64748B; }
 .ic-pink   { background: #E84A7F; }
 
