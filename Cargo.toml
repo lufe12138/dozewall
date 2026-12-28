@@ -6,6 +6,7 @@ members = [
     "crates/dozewall-sync",
     "crates/dozewall-updater",
     "crates/dozewall-platform-win",
+    "crates/dozewall-platform-mac",
     "apps/dozewalld",
     "apps/dozewall-ui",
 ]

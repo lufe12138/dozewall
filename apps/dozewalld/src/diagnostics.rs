@@ -9,8 +9,10 @@ use dozewall_core::ipc::{
 };
 use dozewall_core::model::{RenderState, ResourceState};
 use dozewall_core::traits::{DesktopLayerHost, EnvironmentProbe};
-use dozewall_platform_win::media_renderer::WinMediaRenderer;
-use dozewall_platform_win::runtime::{local_time_hms, query_process_memory_snapshot};
+
+use crate::platform::{
+    PlatformRenderer, local_time_hms, query_process_memory_snapshot, renderer_video_diagnostics,
+};
 
 pub const MAX_RECENT_EVENTS: usize = 16;
 
@@ -109,7 +111,7 @@ pub fn summarize_tray_state(snapshots: &[DisplayStatusSnapshot], is_manual_pause
 
 /// 采集结构化的后台实时内存、视频子进程显存与最近运行事件快照（供 `dozewall-ui` 实时渲染）。
 pub fn collect_daemon_diagnostics<H, P>(
-    coordinator: &mut WallpaperCoordinator<H, WinMediaRenderer, P>,
+    coordinator: &mut WallpaperCoordinator<H, PlatformRenderer, P>,
     mode_label: &str,
     tray_icon_active: bool,
     tray_status_note: &str,
@@ -127,7 +129,7 @@ where
 
     let mut video_metrics = Vec::new();
     for snap in &displays {
-        if let Some(diag) = coordinator.renderer().video_diagnostics(&snap.display.id) {
+        if let Some(diag) = renderer_video_diagnostics(coordinator.renderer(), &snap.display.id) {
             video_metrics.push(DisplayVideoMetrics {
                 display_id: snap.display.id.clone(),
                 display_index: snap.display.display_index,

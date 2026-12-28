@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod diagnostics;
+mod platform;
 mod playlist;
 
 use std::collections::{HashMap, VecDeque};
@@ -9,31 +10,24 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use dozewall_core::config::AppConfig;
+use dozewall_core::config::{AccentColor, AppConfig, ThemeMode};
 use dozewall_core::coordinator::WallpaperCoordinator;
 use dozewall_core::ipc::{DaemonEventEntry, DaemonResponse, UiToDaemonCommand};
 use dozewall_core::model::{
     DisplayId, RenderState, ScaleMode, WallpaperAsset, WallpaperKind,
 };
 use dozewall_core::traits::{DesktopLayerHost, EnvironmentProbe, RendererEventKind};
-use dozewall_platform_win::create_windows_backend;
-use dozewall_platform_win::desktop_host::WinDesktopInjectionMode;
-use dozewall_platform_win::ipc_pipe::{LocalIpcServer, send_ipc_command};
-use dozewall_platform_win::media_renderer::WinMediaRenderer;
-use dozewall_platform_win::runtime::{
-    SingleInstanceGuard, WinDesktopEvent, WinProcessGuard, query_process_memory_snapshot,
-    request_quit, run_event_loop, schedule_diagnostics_snapshot_ms, spawn_sibling_executable,
-    try_attach_parent_console,
-};
-use dozewall_platform_win::tray::{
-    TrayMenuAction, WinSystemTray, show_error_dialog, show_info_dialog,
-};
-use dozewall_platform_win::tray_menu::{TrayMenuState, TrayStatusTone};
-use dozewall_platform_win::video_worker::{VIDEO_WORKER_CLI_FLAG, run_video_worker_process};
 
 use crate::diagnostics::{
     MAX_RECENT_EVENTS, bytes_to_mb, collect_daemon_diagnostics, format_diagnostics_report,
     push_event, render_state_label, summarize_tray_state,
+};
+use crate::platform::{
+    DaemonEvent, DaemonTrayAction, DaemonTrayState, LocalIpcServer, PlatformRenderer,
+    PlatformTray, ProcessGuard, SingleInstanceGuard, create_backend, host_mode_label,
+    maybe_run_video_worker_from_args, query_process_memory_snapshot, request_quit, run_event_loop,
+    schedule_diagnostics_snapshot_ms, send_ipc_command, show_error_dialog, show_info_dialog,
+    spawn_sibling_executable, tray_mounted_note, try_attach_parent_console,
 };
 use crate::playlist::PlaylistController;
 
@@ -177,12 +171,49 @@ fn persist_daemon_state(
     }
 }
 
+fn build_tray_state<H, P>(
+    coord: &WallpaperCoordinator<H, PlatformRenderer, P>,
+    last_tray_tip: &str,
+    ui_theme: ThemeMode,
+    ui_accent: AccentColor,
+) -> DaemonTrayState
+where
+    H: DesktopLayerHost,
+    P: EnvironmentProbe,
+{
+    let status_header = if last_tray_tip.is_empty() {
+        "运行中".to_string()
+    } else {
+        last_tray_tip
+            .strip_prefix("DozeWall - ")
+            .unwrap_or(last_tray_tip)
+            .to_string()
+    };
+    let policy = coord.power_policy();
+    let memory_badge = query_process_memory_snapshot()
+        .and_then(|m| m.private_working_set_bytes)
+        .map(|b| format!("{:.1} MB", bytes_to_mb(b)))
+        .unwrap_or_default();
+    DaemonTrayState {
+        status_label: status_header,
+        memory_badge,
+        version_label: format!("v{}", env!("CARGO_PKG_VERSION")),
+        is_manual_paused: coord.is_manual_paused(),
+        pause_on_occluded: policy.pause_when_occluded,
+        release_on_game: policy.release_vram_on_fullscreen_game,
+        theme: ui_theme,
+        accent: ui_accent,
+    }
+}
+
 fn sync_state_transitions<H, P>(
-    coord: &mut WallpaperCoordinator<H, WinMediaRenderer, P>,
-    tray_opt: &mut Option<WinSystemTray>,
+    coord: &mut WallpaperCoordinator<H, PlatformRenderer, P>,
+    tray_opt: &mut Option<PlatformTray>,
     logs: &mut VecDeque<DaemonEventEntry>,
     last_states: &mut HashMap<DisplayId, RenderState>,
     last_tray_tip: &mut String,
+    ui_theme: ThemeMode,
+    ui_accent: AccentColor,
 ) where
     H: DesktopLayerHost,
     P: EnvironmentProbe,
@@ -235,6 +266,10 @@ fn sync_state_transitions<H, P>(
                 t.update_tooltip(&new_tip);
             }
             *last_tray_tip = new_tip;
+        }
+        if let Some(t) = tray_opt.as_ref() {
+            let menu_state = build_tray_state(coord, last_tray_tip, ui_theme, ui_accent);
+            t.sync_state(&menu_state);
         }
     }
 }
@@ -307,19 +342,120 @@ fn open_manager_ui(logs: &mut VecDeque<DaemonEventEntry>) {
             push_event(logs, "red", format!("启动管理中心失败: {err}"), "");
             show_error_dialog(
                 "未找到 DozeWall 管理中心",
-                &format!("无法启动配套的 dozewall-ui.exe：{err}\n请确认它与 dozewalld.exe 位于同一目录。"),
+                &format!("无法启动配套的 dozewall-ui：{err}\n请确认它与 dozewalld 位于同一目录。"),
             );
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn execute_tray_action<H, P>(
+    action: DaemonTrayAction,
+    coordinator: &mut WallpaperCoordinator<H, PlatformRenderer, P>,
+    tray: &mut Option<PlatformTray>,
+    recent_events: &mut VecDeque<DaemonEventEntry>,
+    last_states: &mut HashMap<DisplayId, RenderState>,
+    last_tray_tip: &mut String,
+    mode_label: &str,
+    tray_status_note: &str,
+    ui_theme: ThemeMode,
+    ui_accent: AccentColor,
+) where
+    H: DesktopLayerHost,
+    P: EnvironmentProbe,
+{
+    match action {
+        DaemonTrayAction::OpenManager => {
+            open_manager_ui(recent_events);
+        }
+        DaemonTrayAction::TogglePause => {
+            let next_pause = !coordinator.is_manual_paused();
+            let _ = coordinator.handle_command(UiToDaemonCommand::SetManualPause(next_pause));
+            push_event(
+                recent_events,
+                if next_pause { "amber" } else { "green" },
+                if next_pause {
+                    "已通过托盘菜单手动暂停壁纸"
+                } else {
+                    "已通过托盘菜单恢复壁纸播放"
+                },
+                if next_pause { "解码 0%" } else { "" },
+            );
+            sync_state_transitions(
+                coordinator,
+                tray,
+                recent_events,
+                last_states,
+                last_tray_tip,
+                ui_theme,
+                ui_accent,
+            );
+        }
+        DaemonTrayAction::ShowDiagnostics => {
+            let diag = collect_daemon_diagnostics(
+                coordinator,
+                mode_label,
+                tray.is_some(),
+                tray_status_note,
+                recent_events,
+            );
+            let report = format_diagnostics_report(&diag);
+            show_info_dialog("DozeWall 运行状态与内存体检", &report);
+        }
+        DaemonTrayAction::ToggleOcclusionPause => {
+            let mut next_policy = coordinator.power_policy();
+            next_policy.pause_when_occluded = !next_policy.pause_when_occluded;
+            let _ = coordinator.handle_command(UiToDaemonCommand::UpdatePowerPolicy(next_policy));
+            persist_daemon_state(None, Some(next_policy));
+            sync_state_transitions(
+                coordinator,
+                tray,
+                recent_events,
+                last_states,
+                last_tray_tip,
+                ui_theme,
+                ui_accent,
+            );
+        }
+        DaemonTrayAction::ToggleGameSuspend => {
+            let mut next_policy = coordinator.power_policy();
+            next_policy.release_vram_on_fullscreen_game =
+                !next_policy.release_vram_on_fullscreen_game;
+            let _ = coordinator.handle_command(UiToDaemonCommand::UpdatePowerPolicy(next_policy));
+            persist_daemon_state(None, Some(next_policy));
+            sync_state_transitions(
+                coordinator,
+                tray,
+                recent_events,
+                last_states,
+                last_tray_tip,
+                ui_theme,
+                ui_accent,
+            );
+        }
+        DaemonTrayAction::ReattachDesktop => {
+            push_event(recent_events, "blue", "手动触发重新校准桌面壁纸层", "");
+            let _ = coordinator.on_shell_restarted();
+            sync_state_transitions(
+                coordinator,
+                tray,
+                recent_events,
+                last_states,
+                last_tray_tip,
+                ui_theme,
+                ui_accent,
+            );
+        }
+        DaemonTrayAction::Quit => {
+            request_quit();
+        }
+    }
+}
+
 fn main() -> ExitCode {
-    // 内部独立视频解码工作子进程入口（退出即 100% 归还显卡驱动内存与显存）
-    if std::env::args().nth(1).as_deref() == Some(VIDEO_WORKER_CLI_FLAG) {
-        return match run_video_worker_process() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
-        };
+    // 内部独立视频解码工作子进程入口（Windows 退出即 100% 归还显卡驱动内存与显存）
+    if let Some(code) = maybe_run_video_worker_from_args() {
+        return code;
     }
 
     try_attach_parent_console();
@@ -349,7 +485,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let _process_guard = match WinProcessGuard::init() {
+    let _process_guard = match ProcessGuard::init() {
         Ok(guard) => guard,
         Err(err) => {
             let msg = format!("初始化系统环境失败: {err}");
@@ -360,7 +496,7 @@ fn main() -> ExitCode {
     };
 
     let initial_config = AppConfig::load_default_or_fallback();
-    let (host, renderer, probe) = create_windows_backend();
+    let (host, renderer, probe) = create_backend();
     let mut coordinator =
         WallpaperCoordinator::new(host, renderer, probe, initial_config.power_policy);
     let mut playlist_ctrl = PlaylistController::from_config(&initial_config);
@@ -447,20 +583,12 @@ fn main() -> ExitCode {
         }
     }
 
-    let mode_label = match coordinator.host().detected_mode() {
-        Some(WinDesktopInjectionMode::Win1124H2ProgmanChild) => {
-            "Windows 11 24H2+ 分层子窗口模式 (Progman Child)"
-        }
-        Some(WinDesktopInjectionMode::LegacyTopLevelWorkerW) => {
-            "传统顶层 WorkerW 模式 (Windows 10 / Windows 11 23H2)"
-        }
-        None => "待机监听模式",
-    };
+    let mode_label = host_mode_label(coordinator.host());
 
     let ipc_server = match LocalIpcServer::start_default() {
         Ok(srv) => Some(srv),
         Err(err) => {
-            eprintln!("警告: 启动本地命名管道服务失败（管理界面将无法热连接）: {err}");
+            eprintln!("警告: 启动本地进程通信服务失败（管理界面将无法热连接）: {err}");
             None
         }
     };
@@ -486,14 +614,12 @@ fn main() -> ExitCode {
     let mut ui_theme = initial_config.ui.theme;
     let mut ui_accent = initial_config.ui.accent;
 
+    let initial_tray_state = build_tray_state(&coordinator, "", ui_theme, ui_accent);
     let (mut tray, mut tray_status_note) = if initial_config.ui.show_tray_icon {
-        match WinSystemTray::new("DozeWall - 正在运行") {
-            Ok(t) => (
-                Some(t),
-                "已挂载到系统托盘（如未直接显示，请点任务栏右下角 ^ 展开查看）".to_string(),
-            ),
+        match PlatformTray::new("DozeWall - 正在运行", &initial_tray_state) {
+            Ok(t) => (Some(t), tray_mounted_note().to_string()),
             Err(err) => {
-                eprintln!("警告: 注册系统托盘图标失败: {err}");
+                eprintln!("警告: 注册系统托盘/菜单栏图标失败: {err}");
                 push_event(&mut recent_events, "red", format!("系统托盘图标注册失败: {err}"), "");
                 (None, err.to_string())
             }
@@ -515,11 +641,13 @@ fn main() -> ExitCode {
         &mut recent_events,
         &mut last_states,
         &mut last_tray_tip,
+        ui_theme,
+        ui_accent,
     );
 
     let loop_res = run_event_loop(|event| match event {
-        WinDesktopEvent::ShellRestarted => {
-            push_event(&mut recent_events, "amber", "检测到桌面资源管理器重启，正在恢复壁纸层与托盘", "");
+        DaemonEvent::ShellRestarted => {
+            push_event(&mut recent_events, "amber", "检测到桌面环境重启，正在恢复壁纸层与托盘", "");
             if let Err(err) = coordinator.on_shell_restarted() {
                 push_event(&mut recent_events, "red", format!("桌面恢复部分失败: {err}"), "");
             }
@@ -537,9 +665,11 @@ fn main() -> ExitCode {
                 &mut recent_events,
                 &mut last_states,
                 &mut last_tray_tip,
+                ui_theme,
+                ui_accent,
             );
         }
-        WinDesktopEvent::DisplayLayoutChanged => {
+        DaemonEvent::DisplayLayoutChanged => {
             push_event(&mut recent_events, "blue", "检测到显示器布局或分辨率变化，重新对齐", "");
             if let Err(err) = coordinator.on_display_layout_changed() {
                 push_event(&mut recent_events, "red", format!("布局对齐部分失败: {err}"), "");
@@ -550,9 +680,11 @@ fn main() -> ExitCode {
                 &mut recent_events,
                 &mut last_states,
                 &mut last_tray_tip,
+                ui_theme,
+                ui_accent,
             );
         }
-        WinDesktopEvent::EnvironmentCheckTick => {
+        DaemonEvent::EnvironmentCheckTick => {
             let _ = coordinator.refresh_environment_states();
 
             // 按需启用的「定时轮播」扩展：仅在桌面未休眠且未暂停时按周期轮换
@@ -591,9 +723,11 @@ fn main() -> ExitCode {
                 &mut recent_events,
                 &mut last_states,
                 &mut last_tray_tip,
+                ui_theme,
+                ui_accent,
             );
         }
-        WinDesktopEvent::MediaEngineNotification => {
+        DaemonEvent::MediaEngineNotification => {
             let events = coordinator.renderer_mut().drain_async_events();
             for ev in events {
                 match &ev.kind {
@@ -623,9 +757,11 @@ fn main() -> ExitCode {
                 &mut recent_events,
                 &mut last_states,
                 &mut last_tray_tip,
+                ui_theme,
+                ui_accent,
             );
         }
-        WinDesktopEvent::IpcCommandReceived => {
+        DaemonEvent::IpcCommandReceived => {
             let pending = ipc_server
                 .as_ref()
                 .map(LocalIpcServer::drain_pending)
@@ -687,11 +823,11 @@ fn main() -> ExitCode {
                         ui_accent = cfg.ui.accent;
                         playlist_ctrl.reload(&cfg);
                         if cfg.ui.show_tray_icon && tray.is_none() {
-                            match WinSystemTray::new("DozeWall - 运行中") {
+                            let cur_state =
+                                build_tray_state(&coordinator, &last_tray_tip, ui_theme, ui_accent);
+                            match PlatformTray::new("DozeWall - 运行中", &cur_state) {
                                 Ok(t) => {
-                                    tray_status_note =
-                                        "已挂载到系统托盘（如未直接显示，请点任务栏右下角 ^ 展开查看）"
-                                            .to_string();
+                                    tray_status_note = tray_mounted_note().to_string();
                                     tray = Some(t);
                                 }
                                 Err(err) => {
@@ -727,9 +863,11 @@ fn main() -> ExitCode {
                 &mut recent_events,
                 &mut last_states,
                 &mut last_tray_tip,
+                ui_theme,
+                ui_accent,
             );
         }
-        WinDesktopEvent::DiagnosticsTimer => {
+        DaemonEvent::DiagnosticsTimer => {
             let diag = collect_daemon_diagnostics(
                 &mut coordinator,
                 mode_label,
@@ -740,131 +878,39 @@ fn main() -> ExitCode {
             let report = format_diagnostics_report(&diag);
             println!("\n--- 运行稳态诊断报告（起播 3 秒后实测）---\n{report}\n------------------------------------------\n");
         }
-        WinDesktopEvent::TrayDoubleClicked => {
+        DaemonEvent::TrayDoubleClicked => {
             open_manager_ui(&mut recent_events);
         }
-        WinDesktopEvent::TrayContextMenuRequested => {
-            let status_header = if last_tray_tip.is_empty() {
-                "运行中".to_string()
-            } else {
-                last_tray_tip
-                    .strip_prefix("DozeWall - ")
-                    .unwrap_or(&last_tray_tip)
-                    .to_string()
-            };
-            let policy = coordinator.power_policy();
-            let manual_paused = coordinator.is_manual_paused();
-            let memory_badge = query_process_memory_snapshot()
-                .and_then(|m| m.private_working_set_bytes)
-                .map(|b| format!("{:.1} MB", bytes_to_mb(b)))
-                .unwrap_or_default();
-            let status_tone = if manual_paused
-                || status_header.contains("休眠")
-                || status_header.contains("暂停")
-            {
-                TrayStatusTone::Paused
-            } else if status_header.contains("待机") {
-                TrayStatusTone::Idle
-            } else {
-                TrayStatusTone::Active
-            };
-            let menu_state = TrayMenuState {
-                status_label: status_header,
-                memory_badge,
-                version_label: format!("v{}", env!("CARGO_PKG_VERSION")),
-                status_tone,
-                is_manual_paused: manual_paused,
-                pause_on_occluded: policy.pause_when_occluded,
-                release_on_game: policy.release_vram_on_fullscreen_game,
-                theme: ui_theme,
-                accent: ui_accent,
-            };
-
-            let action = tray.as_ref().and_then(|t| t.show_context_menu(&menu_state));
-
-            if let Some(action) = action {
-                match action {
-                    TrayMenuAction::OpenManager => {
-                        open_manager_ui(&mut recent_events);
-                    }
-                    TrayMenuAction::TogglePause => {
-                        let next_pause = !coordinator.is_manual_paused();
-                        let _ = coordinator
-                            .handle_command(UiToDaemonCommand::SetManualPause(next_pause));
-                        push_event(
-                            &mut recent_events,
-                            if next_pause { "amber" } else { "green" },
-                            if next_pause {
-                                "已通过托盘菜单手动暂停壁纸"
-                            } else {
-                                "已通过托盘菜单恢复壁纸播放"
-                            },
-                            if next_pause { "解码 0%" } else { "" },
-                        );
-                        sync_state_transitions(
-                            &mut coordinator,
-                            &mut tray,
-                            &mut recent_events,
-                            &mut last_states,
-                            &mut last_tray_tip,
-                        );
-                    }
-                    TrayMenuAction::ShowDiagnostics => {
-                        let diag = collect_daemon_diagnostics(
-                            &mut coordinator,
-                            mode_label,
-                            tray.is_some(),
-                            &tray_status_note,
-                            &recent_events,
-                        );
-                        let report = format_diagnostics_report(&diag);
-                        show_info_dialog("DozeWall 运行状态与内存体检", &report);
-                    }
-                    TrayMenuAction::ToggleOcclusionPause => {
-                        let mut next_policy = coordinator.power_policy();
-                        next_policy.pause_when_occluded = !next_policy.pause_when_occluded;
-                        let _ = coordinator
-                            .handle_command(UiToDaemonCommand::UpdatePowerPolicy(next_policy));
-                        persist_daemon_state(None, Some(next_policy));
-                        sync_state_transitions(
-                            &mut coordinator,
-                            &mut tray,
-                            &mut recent_events,
-                            &mut last_states,
-                            &mut last_tray_tip,
-                        );
-                    }
-                    TrayMenuAction::ToggleGameSuspend => {
-                        let mut next_policy = coordinator.power_policy();
-                        next_policy.release_vram_on_fullscreen_game =
-                            !next_policy.release_vram_on_fullscreen_game;
-                        let _ = coordinator
-                            .handle_command(UiToDaemonCommand::UpdatePowerPolicy(next_policy));
-                        persist_daemon_state(None, Some(next_policy));
-                        sync_state_transitions(
-                            &mut coordinator,
-                            &mut tray,
-                            &mut recent_events,
-                            &mut last_states,
-                            &mut last_tray_tip,
-                        );
-                    }
-                    TrayMenuAction::ReattachDesktop => {
-                        push_event(&mut recent_events, "blue", "手动触发重新校准桌面壁纸层", "");
-                        let _ = coordinator.on_shell_restarted();
-                        sync_state_transitions(
-                            &mut coordinator,
-                            &mut tray,
-                            &mut recent_events,
-                            &mut last_states,
-                            &mut last_tray_tip,
-                        );
-                    }
-                    TrayMenuAction::Quit => {
-                        request_quit();
-                    }
-                }
+        DaemonEvent::TrayContextMenuRequested => {
+            let menu_state = build_tray_state(&coordinator, &last_tray_tip, ui_theme, ui_accent);
+            if let Some(action) = tray.as_ref().and_then(|t| t.show_context_menu(&menu_state)) {
+                execute_tray_action(
+                    action,
+                    &mut coordinator,
+                    &mut tray,
+                    &mut recent_events,
+                    &mut last_states,
+                    &mut last_tray_tip,
+                    mode_label,
+                    &tray_status_note,
+                    ui_theme,
+                    ui_accent,
+                );
             }
+        }
+        DaemonEvent::TrayAction(action) => {
+            execute_tray_action(
+                action,
+                &mut coordinator,
+                &mut tray,
+                &mut recent_events,
+                &mut last_states,
+                &mut last_tray_tip,
+                mode_label,
+                &tray_status_note,
+                ui_theme,
+                ui_accent,
+            );
         }
     });
 

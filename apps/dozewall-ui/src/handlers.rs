@@ -12,10 +12,6 @@ use dozewall_core::config::{
 };
 use dozewall_core::ipc::{DaemonDiagnostics, DaemonResponse, UiToDaemonCommand};
 use dozewall_core::model::{DisplayId, PowerPolicy, ScaleMode, WallpaperAsset, WallpaperKind};
-use dozewall_platform_win::autostart::{is_autostart_enabled, set_autostart_enabled};
-use dozewall_platform_win::credentials::{
-    WEBDAV_CREDENTIAL_TARGET, delete_secret, has_secret, load_secret, save_secret,
-};
 use dozewall_sources::downloader::download_remote_wallpaper;
 use dozewall_sources::{RemoteWallpaperItem, SourceRegistry, validate_public_http_url};
 use dozewall_sync::webdav::{WebDavAccount, normalize_webdav_folder_url};
@@ -34,6 +30,10 @@ use crate::daemon_client::{
 use crate::library::{
     clear_thumbnail_cache, compute_cache_size_bytes, compute_directory_size_bytes, is_video_path,
     migrate_wallpapers_directory, open_folder_in_file_manager, reveal_in_file_manager,
+};
+use crate::platform::{
+    WEBDAV_CREDENTIAL_TARGET, delete_secret, has_secret, is_autostart_enabled, load_secret,
+    save_secret, set_autostart_enabled,
 };
 use crate::rpc::{UiHostEvent, UiPushEvent, UiRpcRequest, UiRpcResponse};
 
@@ -770,10 +770,15 @@ fn handle_set_autostart(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResponse
         Err(e) => return UiRpcResponse::err(req.id, format!("参数格式错误: {e}")),
     };
 
+    let daemon_bin_name = if cfg!(windows) {
+        "dozewalld.exe"
+    } else {
+        "dozewalld"
+    };
     let daemon_path = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|dir| dir.join("dozewalld.exe")))
-        .unwrap_or_else(|| PathBuf::from("dozewalld.exe"));
+        .and_then(|p| p.parent().map(|dir| dir.join(daemon_bin_name)))
+        .unwrap_or_else(|| PathBuf::from(daemon_bin_name));
 
     if let Err(err) = set_autostart_enabled(payload.enabled, &daemon_path) {
         return UiRpcResponse::err(req.id, err.to_string());

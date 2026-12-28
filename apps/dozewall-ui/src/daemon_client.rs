@@ -4,8 +4,8 @@ use std::thread;
 use std::time::Duration;
 
 use dozewall_core::ipc::{DaemonDiagnostics, DaemonResponse, UiToDaemonCommand};
-use dozewall_platform_win::ipc_pipe::send_ipc_command;
-use dozewall_platform_win::runtime::spawn_sibling_executable;
+
+use crate::platform::{send_ipc_command, spawn_sibling_executable};
 
 const DEFAULT_IPC_TIMEOUT: Duration = Duration::from_secs(4);
 
@@ -46,13 +46,13 @@ pub fn start_daemon_and_wait() -> Result<Option<DaemonDiagnostics>, String> {
 pub fn ensure_daemon_ready_for_ui() -> Option<DaemonDiagnostics> {
     let current_ver = env!("CARGO_PKG_VERSION");
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
         if let Some(diag) = query_live_diagnostics() {
             if diag.daemon_version == current_ver {
                 return Some(diag);
             }
-            // 旧版 dozewalld（例如之前测试遗留的 v0.4.0/v0.4.1）仍在运行，自动平滑替换为当前版本
+            // 旧版 dozewalld 仍在运行，自动平滑替换为当前版本
             let _ = send_command(&UiToDaemonCommand::ShutdownDaemon);
             for _ in 0..15 {
                 thread::sleep(Duration::from_millis(100));
@@ -64,7 +64,7 @@ pub fn ensure_daemon_ready_for_ui() -> Option<DaemonDiagnostics> {
         start_daemon_and_wait().ok().flatten()
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = current_ver;
         query_live_diagnostics()

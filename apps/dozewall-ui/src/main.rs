@@ -4,6 +4,7 @@
 mod daemon_client;
 mod handlers;
 mod library;
+mod platform;
 mod rpc;
 
 use std::borrow::Cow;

@@ -1,0 +1,23 @@
+//! `dozewall-ui` 跨平台系统能力统一出口（macOS 走 `dozewall-platform-mac`，Windows 走 `dozewall-platform-win`）。
+
+#[cfg(target_os = "macos")]
+pub use dozewall_platform_mac::autostart::{is_autostart_enabled, set_autostart_enabled};
+#[cfg(target_os = "macos")]
+pub use dozewall_platform_mac::credentials::{
+    WEBDAV_CREDENTIAL_TARGET, delete_secret, has_secret, load_secret, save_secret,
+};
+#[cfg(target_os = "macos")]
+pub use dozewall_platform_mac::ipc_sock::send_ipc_command;
+#[cfg(target_os = "macos")]
+pub use dozewall_platform_mac::runtime::spawn_sibling_executable;
+
+#[cfg(not(target_os = "macos"))]
+pub use dozewall_platform_win::autostart::{is_autostart_enabled, set_autostart_enabled};
+#[cfg(not(target_os = "macos"))]
+pub use dozewall_platform_win::credentials::{
+    WEBDAV_CREDENTIAL_TARGET, delete_secret, has_secret, load_secret, save_secret,
+};
+#[cfg(not(target_os = "macos"))]
+pub use dozewall_platform_win::ipc_pipe::send_ipc_command;
+#[cfg(not(target_os = "macos"))]
+pub use dozewall_platform_win::runtime::spawn_sibling_executable;
