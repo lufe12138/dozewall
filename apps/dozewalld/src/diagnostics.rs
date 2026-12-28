@@ -11,8 +11,8 @@ use dozewall_core::model::{RenderState, ResourceState};
 use dozewall_core::traits::{DesktopLayerHost, EnvironmentProbe};
 
 use crate::platform::{
-    PlatformRenderer, is_desktop_icons_hidden, local_time_hms, query_process_memory_snapshot,
-    renderer_video_diagnostics,
+    PlatformRenderer, is_desktop_icons_hidden, is_system_dark_mode, local_time_hms,
+    query_process_memory_snapshot, renderer_video_diagnostics,
 };
 
 pub const MAX_RECENT_EVENTS: usize = 16;
@@ -116,6 +116,7 @@ pub fn collect_daemon_diagnostics<H, P>(
     mode_label: &str,
     tray_icon_active: bool,
     tray_status_note: &str,
+    hotkey_errors: &[String],
     recent_events: &VecDeque<DaemonEventEntry>,
 ) -> DaemonDiagnostics
 where
@@ -159,6 +160,8 @@ where
         daemon_private_commit_bytes: mem.private_commit_bytes,
         manual_paused: coordinator.is_manual_paused(),
         desktop_icons_hidden: is_desktop_icons_hidden(),
+        system_dark_mode: is_system_dark_mode(),
+        hotkey_errors: hotkey_errors.to_vec(),
         policy: coordinator.power_policy(),
         displays,
         video_metrics,

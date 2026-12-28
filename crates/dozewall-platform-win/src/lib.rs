@@ -12,6 +12,7 @@ mod d3d_video;
 pub mod desktop_host;
 pub mod desktop_icons;
 pub mod environment_probe;
+pub mod hotkeys;
 pub mod ipc_pipe;
 pub mod media_renderer;
 mod mf_video;

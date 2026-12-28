@@ -60,9 +60,22 @@ impl PlaylistController {
         if self.last_switch.elapsed() < self.interval {
             return None;
         }
+        self.pick_next_now(current_path)
+    }
+
+    /// 立即从本地库挑选下一份可用壁纸（供全局快捷键「切换下一张壁纸」与定时轮播复用）。
+    pub fn pick_next_now(
+        &mut self,
+        current_path: Option<&PathBuf>,
+    ) -> Option<(String, WallpaperAsset)> {
+        if self.items.is_empty() {
+            return None;
+        }
         self.last_switch = Instant::now();
 
-        let next_idx = if self.shuffle {
+        let next_idx = if self.items.len() == 1 {
+            0
+        } else if self.shuffle {
             // 轻量无外部依赖伪随机选片，保证不连续重复同一张
             let seed = self.last_switch.elapsed().subsec_nanos() as usize
                 ^ (self.cursor.wrapping_mul(31).wrapping_add(7));

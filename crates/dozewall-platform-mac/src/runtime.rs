@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use dozewall_core::hotkeys::HotkeyAction;
 use dozewall_core::traits::PlatformError;
 
 use crate::tray::TrayMenuAction;
@@ -27,6 +28,8 @@ pub enum MacDesktopEvent {
     MediaEngineNotification,
     IpcCommandReceived,
     DiagnosticsTimer,
+    SystemThemeChanged,
+    HotkeyPressed(HotkeyAction),
     TrayAction(TrayMenuAction),
 }
 
@@ -187,6 +190,62 @@ pub fn local_time_hms() -> String {
         }
     }
     "00:00:00".to_string()
+}
+
+/// 返回本地当前时间距离今日 00:00 的分钟数（`0..1440`，供日夜定时切换扩展纯本地判断）。
+pub fn local_minutes_of_day() -> u16 {
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: isize,
+            tm_zone: *const i8,
+        }
+        unsafe extern "C" {
+            fn time(t: *mut isize) -> isize;
+            fn localtime_r(timep: *const isize, result: *mut Tm) -> *mut Tm;
+        }
+        unsafe {
+            let mut now: isize = 0;
+            time(&raw mut now);
+            let mut tm = std::mem::zeroed::<Tm>();
+            if !localtime_r(&raw const now, &raw mut tm).is_null() {
+                let h = tm.tm_hour.clamp(0, 23) as u16;
+                let m = tm.tm_min.clamp(0, 59) as u16;
+                return h * 60 + m;
+            }
+        }
+    }
+    12 * 60
+}
+
+/// 查询当前 macOS 是否启用了深色外观模式（读取 `NSUserDefaults.AppleInterfaceStyle`，纯本地零联网）。
+pub fn is_system_dark_mode() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSString, NSUserDefaults};
+
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let key = NSString::from_str("AppleInterfaceStyle");
+        let is_dark = defaults
+            .stringForKey(&key)
+            .is_some_and(|s| s.to_string().eq_ignore_ascii_case("Dark"));
+        Some(is_dark)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 /// 通过 macOS Mach `task_info(TASK_VM_INFO)` 查询当前进程的 `phys_footprint`（与活动监视器内存口径一致）。
@@ -522,6 +581,18 @@ mod mac_loop {
                 &unlock_block,
             )
         };
+        let theme_name = NSString::from_str("AppleInterfaceThemeChangedNotification");
+        let theme_block = RcBlock::new(|_note: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+            invoke_handler_on_main(MacDesktopEvent::SystemThemeChanged);
+        });
+        let theme_obs = unsafe {
+            dist_nc.addObserverForName_object_queue_usingBlock(
+                Some(&theme_name),
+                None,
+                None,
+                &theme_block,
+            )
+        };
 
         let ws_nc = NSWorkspace::sharedWorkspace().notificationCenter();
         let sleep_block = RcBlock::new(|_note: std::ptr::NonNull<objc2_foundation::NSNotification>| {
@@ -564,7 +635,8 @@ mod mac_loop {
         // 进入原生 AppKit 主循环
         app.run();
 
-        // 清理定时器、通知观察者与主循环回调，避免悬挂引用
+        // 清理热键、定时器、通知观察者与主循环回调，避免悬挂引用
+        crate::hotkeys::unregister_all_global_hotkeys();
         tick_timer.invalidate();
         unsafe {
             use objc2::rc::Retained;
@@ -572,6 +644,7 @@ mod mac_loop {
             default_nc.removeObserver(&*Retained::as_ptr(&screen_obs).cast::<AnyObject>());
             dist_nc.removeObserver(&*Retained::as_ptr(&lock_obs).cast::<AnyObject>());
             dist_nc.removeObserver(&*Retained::as_ptr(&unlock_obs).cast::<AnyObject>());
+            dist_nc.removeObserver(&*Retained::as_ptr(&theme_obs).cast::<AnyObject>());
             ws_nc.removeObserver(&*Retained::as_ptr(&sleep_obs).cast::<AnyObject>());
             ws_nc.removeObserver(&*Retained::as_ptr(&wake_obs).cast::<AnyObject>());
         }

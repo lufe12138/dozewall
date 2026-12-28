@@ -750,7 +750,13 @@ fn handle_update_extensions(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResp
         Err(err) => return UiRpcResponse::err(req.id, err),
     };
     let _ = send_command(&UiToDaemonCommand::ReloadExtensions);
-    UiRpcResponse::ok(req.id, json!({ "config": updated }))
+    UiRpcResponse::ok(
+        req.id,
+        json!({
+            "config": updated,
+            "diagnostics": query_live_diagnostics(),
+        }),
+    )
 }
 
 fn handle_update_ui_preferences(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResponse {

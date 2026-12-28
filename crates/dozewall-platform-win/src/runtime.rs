@@ -1,3 +1,4 @@
+use dozewall_core::hotkeys::HotkeyAction;
 use dozewall_core::traits::PlatformError;
 
 #[cfg(target_os = "windows")]
@@ -27,6 +28,10 @@ use windows::Win32::System::ProcessStatus::{
     PROCESS_MEMORY_COUNTERS_EX2,
 };
 #[cfg(target_os = "windows")]
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_DWORD, RegCloseKey, RegGetValueW, RegOpenKeyExW,
+};
+#[cfg(target_os = "windows")]
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
@@ -46,9 +51,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetMessageW,
     GetWindowThreadProcessId, IsWindow, KillTimer, MSG, PBT_APMPOWERSTATUSCHANGE, PostMessageW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetTimer, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_INPUT, WM_LBUTTONDBLCLK,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DISPLAYCHANGE, WM_HOTKEY, WM_INPUT,
+    WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 #[cfg(target_os = "windows")]
 use windows::core::{BOOL, PWSTR, w};
@@ -75,6 +80,10 @@ const WM_DOZEWALL_TRAY_DBLCLICK: u32 = WM_APP + 9;
 const WM_DOZEWALL_IPC_COMMAND: u32 = WM_APP + 10;
 #[cfg(target_os = "windows")]
 const WM_DOZEWALL_DESKTOP_DBLCLICK: u32 = WM_APP + 11;
+#[cfg(target_os = "windows")]
+const WM_DOZEWALL_THEME_CHANGED: u32 = WM_APP + 12;
+#[cfg(target_os = "windows")]
+const WM_DOZEWALL_HOTKEY: u32 = WM_APP + 13;
 #[cfg(target_os = "windows")]
 const DIAGNOSTICS_TIMER_ID: usize = 1;
 #[cfg(target_os = "windows")]
@@ -121,6 +130,10 @@ pub enum WinDesktopEvent {
     IpcCommandReceived,
     /// 用户双击了桌面空白区域，请求一键切换桌面图标显隐。
     DesktopBlankDoubleClicked,
+    /// Windows 系统深浅色外观设置发生变更（收到 `WM_SETTINGCHANGE`）。
+    SystemThemeChanged,
+    /// 用户按下了已注册的系统托管全局快捷键。
+    HotkeyPressed(HotkeyAction),
 }
 
 /// 后台守护进程单实例互斥守卫（防止重复启动多个 `dozewalld` 实例互相争抢桌面夹层）。
@@ -281,6 +294,56 @@ pub fn local_time_hms() -> String {
     #[cfg(not(target_os = "windows"))]
     {
         "00:00:00".to_string()
+    }
+}
+
+/// 返回本地当前时间距离今日 00:00 的分钟数（`0..1440`，供日夜定时切换扩展纯本地判断）。
+pub fn local_minutes_of_day() -> u16 {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let st = GetLocalTime();
+        st.wHour.saturating_mul(60).saturating_add(st.wMinute)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        12 * 60
+    }
+}
+
+/// 查询当前 Windows 是否启用了系统深色外观（读取 `Personalize\AppsUseLightTheme`，纯本地零联网）。
+pub fn is_system_dark_mode() -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let mut hkey = HKEY::default();
+        let opened = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            None,
+            KEY_READ,
+            &raw mut hkey,
+        );
+        if opened.0 != 0 {
+            return None;
+        }
+        let mut val: u32 = 1;
+        let mut cb = std::mem::size_of::<u32>() as u32;
+        let status = RegGetValueW(
+            hkey,
+            None,
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut val).cast::<c_void>()),
+            Some(&raw mut cb),
+        );
+        let _ = RegCloseKey(hkey);
+        (status.0 == 0).then_some(val == 0)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
     }
 }
 
@@ -463,6 +526,7 @@ impl Drop for WinProcessGuard {
     fn drop(&mut self) {
         #[cfg(target_os = "windows")]
         unsafe {
+            crate::hotkeys::unregister_all_global_hotkeys();
             crate::desktop_icons::shutdown_double_click_listener();
             WATCHER_HWND_RAW.store(0, Ordering::SeqCst);
             if self.watcher_hwnd_raw != 0 {
@@ -547,6 +611,16 @@ where
                 }
                 WM_DOZEWALL_DESKTOP_DBLCLICK => {
                     on_desktop_event(WinDesktopEvent::DesktopBlankDoubleClicked);
+                    continue;
+                }
+                WM_DOZEWALL_THEME_CHANGED => {
+                    on_desktop_event(WinDesktopEvent::SystemThemeChanged);
+                    continue;
+                }
+                WM_DOZEWALL_HOTKEY => {
+                    if let Some(action) = HotkeyAction::from_numeric_id(msg.wParam.0 as u32) {
+                        on_desktop_event(WinDesktopEvent::HotkeyPressed(action));
+                    }
                     continue;
                 }
                 WM_DOZEWALL_REQUEST_QUIT => {
@@ -734,6 +808,25 @@ unsafe extern "system" fn watcher_wnd_proc(
                 let _ = PostMessageW(Some(hwnd), WM_DOZEWALL_TRAY_DBLCLICK, WPARAM(0), LPARAM(0));
             }
             return LRESULT(0);
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_SETTINGCHANGE {
+        unsafe {
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_DOZEWALL_THEME_CHANGED,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+
+    if msg == WM_HOTKEY {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_DOZEWALL_HOTKEY, wparam, LPARAM(0));
         }
         return LRESULT(0);
     }

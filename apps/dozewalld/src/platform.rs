@@ -3,6 +3,7 @@
 use std::process::ExitCode;
 
 use dozewall_core::config::{AccentColor, ThemeMode};
+use dozewall_core::hotkeys::HotkeyAction;
 use dozewall_core::model::DisplayId;
 use dozewall_core::traits::PlatformError;
 
@@ -66,6 +67,8 @@ pub enum DaemonEvent {
     TrayDoubleClicked,
     TrayContextMenuRequested,
     DesktopBlankDoubleClicked,
+    SystemThemeChanged,
+    HotkeyPressed(HotkeyAction),
     TrayAction(DaemonTrayAction),
 }
 
@@ -75,13 +78,14 @@ mod imp {
     use dozewall_platform_mac::create_macos_backend;
     use dozewall_platform_mac::desktop_host::MacDesktopLayerHost;
     use dozewall_platform_mac::environment_probe::MacEnvironmentProbe;
+    pub use dozewall_platform_mac::hotkeys::{sync_global_hotkeys, unregister_all_global_hotkeys};
     pub use dozewall_platform_mac::ipc_sock::{LocalIpcServer, send_ipc_command};
     use dozewall_platform_mac::media_renderer::MacMediaRenderer;
     use dozewall_platform_mac::runtime::{MacDesktopEvent, MacProcessGuard};
     pub use dozewall_platform_mac::runtime::{
-        SingleInstanceGuard, close_sibling_ui_windows, local_time_hms,
-        query_process_memory_snapshot, request_quit, schedule_diagnostics_snapshot_ms,
-        spawn_sibling_executable, try_attach_parent_console,
+        SingleInstanceGuard, close_sibling_ui_windows, is_system_dark_mode, local_minutes_of_day,
+        local_time_hms, query_process_memory_snapshot, request_quit,
+        schedule_diagnostics_snapshot_ms, spawn_sibling_executable, try_attach_parent_console,
     };
     use dozewall_platform_mac::tray::{MacSystemTray, MacTrayState, TrayMenuAction};
     pub use dozewall_platform_mac::tray::{show_error_dialog, show_info_dialog};
@@ -206,6 +210,8 @@ mod imp {
                 MacDesktopEvent::MediaEngineNotification => DaemonEvent::MediaEngineNotification,
                 MacDesktopEvent::IpcCommandReceived => DaemonEvent::IpcCommandReceived,
                 MacDesktopEvent::DiagnosticsTimer => DaemonEvent::DiagnosticsTimer,
+                MacDesktopEvent::SystemThemeChanged => DaemonEvent::SystemThemeChanged,
+                MacDesktopEvent::HotkeyPressed(act) => DaemonEvent::HotkeyPressed(act),
                 MacDesktopEvent::TrayAction(a) => DaemonEvent::TrayAction(map_action(a)),
             };
             handler(mapped);
@@ -223,13 +229,14 @@ mod imp {
         is_desktop_icons_hidden, set_desktop_icons_hidden, set_double_click_toggle_enabled,
         shutdown_double_click_listener, sync_double_click_foreground_state,
     };
+    pub use dozewall_platform_win::hotkeys::{sync_global_hotkeys, unregister_all_global_hotkeys};
     pub use dozewall_platform_win::ipc_pipe::{LocalIpcServer, send_ipc_command};
     use dozewall_platform_win::media_renderer::WinMediaRenderer;
     use dozewall_platform_win::runtime::{WinDesktopEvent, WinProcessGuard};
     pub use dozewall_platform_win::runtime::{
-        SingleInstanceGuard, close_sibling_ui_windows, local_time_hms,
-        query_process_memory_snapshot, request_quit, schedule_diagnostics_snapshot_ms,
-        spawn_sibling_executable, try_attach_parent_console,
+        SingleInstanceGuard, close_sibling_ui_windows, is_system_dark_mode, local_minutes_of_day,
+        local_time_hms, query_process_memory_snapshot, request_quit,
+        schedule_diagnostics_snapshot_ms, spawn_sibling_executable, try_attach_parent_console,
     };
     use dozewall_platform_win::tray::{TrayMenuAction, WinSystemTray};
     pub use dozewall_platform_win::tray::{show_error_dialog, show_info_dialog};
@@ -364,6 +371,8 @@ mod imp {
                 WinDesktopEvent::DesktopBlankDoubleClicked => {
                     DaemonEvent::DesktopBlankDoubleClicked
                 }
+                WinDesktopEvent::SystemThemeChanged => DaemonEvent::SystemThemeChanged,
+                WinDesktopEvent::HotkeyPressed(act) => DaemonEvent::HotkeyPressed(act),
             };
             handler(mapped);
         })

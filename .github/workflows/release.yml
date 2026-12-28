@@ -183,7 +183,7 @@ jobs:
               "version": app_version,
               "tag": tag_name,
               "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "notes": f"DozeWall {tag_name}：新增 Windows 隐藏桌面图标与零非桌面开销的「双击桌面空白处切换」（退出自动恢复图标）、修复 macOS 27 纯白/深色自适应单色模板菜单栏图标与托盘退出同步关闭管理窗口，并补齐 Windows / macOS 双端优雅一键卸载与可选残留数据清理。",
+              "notes": f"DozeWall {tag_name}：正式上线「日夜 / 深浅色自动切换壁纸」（跟随系统深浅色即时切换或按本地时间段切换，纯本地零联网免定位）与「全局快捷键控制」（默认关闭、双端系统内核托管热键、免 macOS 隐私权限、支持点击录制与冲突提示），扩展中心 4 项按需扩展全部完整闭环。",
               "release_url": f"https://github.com/{repo}/releases/tag/{tag_name}",
               "windows_x86_64": {
                   "installer_url": f"{release_base}/DozeWall-Setup-x86_64.exe",

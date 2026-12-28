@@ -1,6 +1,7 @@
 // MVP 4 正式版隐藏黑框控制台；若从 PowerShell/CMD 启动，通过 try_attach_parent_console() 仍可输出帮助与日志。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod daynight;
 mod diagnostics;
 mod platform;
 mod playlist;
@@ -12,12 +13,14 @@ use std::time::Duration;
 
 use dozewall_core::config::{AccentColor, AppConfig, DesktopIconPreferences, ThemeMode};
 use dozewall_core::coordinator::WallpaperCoordinator;
+use dozewall_core::hotkeys::HotkeyAction;
 use dozewall_core::ipc::{DaemonEventEntry, DaemonResponse, UiToDaemonCommand};
 use dozewall_core::model::{
     DisplayId, RenderState, ScaleMode, WallpaperAsset, WallpaperKind,
 };
 use dozewall_core::traits::{DesktopLayerHost, EnvironmentProbe, RendererEventKind};
 
+use crate::daynight::DayNightController;
 use crate::diagnostics::{
     MAX_RECENT_EVENTS, bytes_to_mb, collect_daemon_diagnostics, format_diagnostics_report,
     push_event, render_state_label, summarize_tray_state,
@@ -25,11 +28,13 @@ use crate::diagnostics::{
 use crate::platform::{
     DaemonEvent, DaemonTrayAction, DaemonTrayState, LocalIpcServer, PlatformRenderer,
     PlatformTray, ProcessGuard, SingleInstanceGuard, close_sibling_ui_windows, create_backend,
-    host_mode_label, is_desktop_icons_hidden, maybe_run_video_worker_from_args,
-    query_process_memory_snapshot, request_quit, run_event_loop, schedule_diagnostics_snapshot_ms,
-    send_ipc_command, set_desktop_icons_hidden, set_double_click_toggle_enabled, show_error_dialog,
-    show_info_dialog, shutdown_double_click_listener, spawn_sibling_executable,
-    sync_double_click_foreground_state, tray_mounted_note, try_attach_parent_console,
+    host_mode_label, is_desktop_icons_hidden, is_system_dark_mode, local_minutes_of_day,
+    maybe_run_video_worker_from_args, query_process_memory_snapshot, request_quit, run_event_loop,
+    schedule_diagnostics_snapshot_ms, send_ipc_command, set_desktop_icons_hidden,
+    set_double_click_toggle_enabled, show_error_dialog, show_info_dialog,
+    shutdown_double_click_listener, spawn_sibling_executable, sync_double_click_foreground_state,
+    sync_global_hotkeys, tray_mounted_note, try_attach_parent_console,
+    unregister_all_global_hotkeys,
 };
 use crate::playlist::PlaylistController;
 
@@ -432,6 +437,111 @@ fn open_manager_ui(logs: &mut VecDeque<DaemonEventEntry>) {
     }
 }
 
+fn apply_daynight_if_needed<H, P>(
+    coordinator: &mut WallpaperCoordinator<H, PlatformRenderer, P>,
+    daynight_ctrl: &mut DayNightController,
+    recent_events: &mut VecDeque<DaemonEventEntry>,
+) -> bool
+where
+    H: DesktopLayerHost,
+    P: EnvironmentProbe,
+{
+    let DaemonResponse::Status { displays, .. } =
+        coordinator.handle_command(UiToDaemonCommand::QueryStatus)
+    else {
+        return false;
+    };
+    let Some(target) = displays
+        .iter()
+        .find(|d| d.display.is_primary && d.target_state != RenderState::SuspendedZeroVram)
+        .or_else(|| {
+            displays
+                .iter()
+                .find(|d| d.target_state != RenderState::SuspendedZeroVram)
+        })
+    else {
+        return false;
+    };
+
+    let Some((phase, title, next_asset)) = daynight_ctrl.poll_switch(
+        is_system_dark_mode(),
+        local_minutes_of_day(),
+        target.desired_wallpaper.as_ref(),
+    ) else {
+        return false;
+    };
+
+    let target_id = target.display.id.clone();
+    if matches!(
+        coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
+            display_id: target_id.clone(),
+            asset: next_asset.clone(),
+        }),
+        DaemonResponse::Ack
+    ) {
+        persist_daemon_state(Some((&target_id, Some(&next_asset))), None);
+        push_event(
+            recent_events,
+            "blue",
+            format!("日夜切换（{}）-> {title}", phase.label()),
+            format!("屏幕 #{}", target.display.display_index),
+        );
+        return true;
+    }
+    false
+}
+
+fn trigger_next_wallpaper_now<H, P>(
+    source_label: &str,
+    coordinator: &mut WallpaperCoordinator<H, PlatformRenderer, P>,
+    playlist_ctrl: &mut PlaylistController,
+    recent_events: &mut VecDeque<DaemonEventEntry>,
+) where
+    H: DesktopLayerHost,
+    P: EnvironmentProbe,
+{
+    let DaemonResponse::Status { displays, .. } =
+        coordinator.handle_command(UiToDaemonCommand::QueryStatus)
+    else {
+        return;
+    };
+    let Some(target) = displays
+        .iter()
+        .find(|d| d.display.is_primary)
+        .or_else(|| displays.first())
+    else {
+        return;
+    };
+
+    let cur_path = target.desired_wallpaper.as_ref().map(|w| &w.path);
+    let Some((title, next_asset)) = playlist_ctrl.pick_next_now(cur_path) else {
+        push_event(
+            recent_events,
+            "amber",
+            format!("{source_label}切换下一张失败：本地壁纸库为空"),
+            "",
+        );
+        return;
+    };
+
+    let target_id = target.display.id.clone();
+    if matches!(
+        coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
+            display_id: target_id.clone(),
+            asset: next_asset.clone(),
+        }),
+        DaemonResponse::Ack
+    ) {
+        persist_daemon_state(Some((&target_id, Some(&next_asset))), None);
+        push_event(
+            recent_events,
+            "blue",
+            format!("已通过{source_label}切换壁纸 -> {title}"),
+            format!("屏幕 #{}", target.display.display_index),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_tray_action<H, P>(
     action: DaemonTrayAction,
@@ -442,6 +552,7 @@ fn execute_tray_action<H, P>(
     last_tray_tip: &mut String,
     mode_label: &str,
     tray_status_note: &str,
+    hotkey_errors: &[String],
     ui_theme: ThemeMode,
     ui_accent: AccentColor,
     desktop_icon_prefs: &mut DesktopIconPreferences,
@@ -484,6 +595,7 @@ fn execute_tray_action<H, P>(
                 mode_label,
                 tray.is_some(),
                 tray_status_note,
+                hotkey_errors,
                 recent_events,
             );
             let report = format_diagnostics_report(&diag);
@@ -613,6 +725,7 @@ fn main() -> ExitCode {
     let mut coordinator =
         WallpaperCoordinator::new(host, renderer, probe, initial_config.power_policy);
     let mut playlist_ctrl = PlaylistController::from_config(&initial_config);
+    let mut daynight_ctrl = DayNightController::from_config(&initial_config);
 
     let displays = match coordinator.handle_command(UiToDaemonCommand::QueryStatus) {
         DaemonResponse::Status { displays, .. } => displays,
@@ -728,6 +841,27 @@ fn main() -> ExitCode {
     let mut ui_accent = initial_config.ui.accent;
     let mut desktop_icon_prefs = initial_config.desktop_icons;
     let mut hidden_by_dozewall = false;
+    let mut hotkey_errors = sync_global_hotkeys(&initial_config.extensions);
+    if initial_config.extensions.hotkeys_enabled {
+        if hotkey_errors.is_empty() {
+            push_event(
+                &mut recent_events,
+                "blue",
+                "已注册系统托管全局快捷键（零钩子、免隐私权限）",
+                "0% CPU",
+            );
+        } else {
+            push_event(
+                &mut recent_events,
+                "amber",
+                format!("部分全局快捷键存在冲突：{}", hotkey_errors.join("；")),
+                "",
+            );
+        }
+    }
+    if apply_daynight_if_needed(&mut coordinator, &mut daynight_ctrl, &mut recent_events) {
+        applied_any = true;
+    }
 
     // 启动时按 Windows 本机偏好应用桌面图标显隐与按需双击检测（macOS 下为无副作用空操作）
     if desktop_icon_prefs.hide_desktop_icons {
@@ -853,6 +987,9 @@ fn main() -> ExitCode {
         DaemonEvent::EnvironmentCheckTick => {
             let _ = coordinator.refresh_environment_states();
 
+            // 按需启用的「日夜 / 深浅色自动切换」扩展（处理定时时段跨越或游戏/锁屏唤醒对齐）
+            let _ = apply_daynight_if_needed(&mut coordinator, &mut daynight_ctrl, &mut recent_events);
+
             // 按需启用的「定时轮播」扩展：仅在桌面未休眠且未暂停时按周期轮换
             if !coordinator.is_manual_paused()
                 && let DaemonResponse::Status { displays, .. } =
@@ -942,6 +1079,7 @@ fn main() -> ExitCode {
                             mode_label,
                             tray.is_some(),
                             &tray_status_note,
+                            &hotkey_errors,
                             &recent_events,
                         );
                         req.respond(DaemonResponse::Diagnostics(diag));
@@ -1053,6 +1191,21 @@ fn main() -> ExitCode {
                         ui_theme = cfg.ui.theme;
                         ui_accent = cfg.ui.accent;
                         playlist_ctrl.reload(&cfg);
+                        daynight_ctrl.reload(&cfg);
+                        hotkey_errors = sync_global_hotkeys(&cfg.extensions);
+                        let _ = apply_daynight_if_needed(
+                            &mut coordinator,
+                            &mut daynight_ctrl,
+                            &mut recent_events,
+                        );
+                        if cfg.extensions.hotkeys_enabled && !hotkey_errors.is_empty() {
+                            push_event(
+                                &mut recent_events,
+                                "amber",
+                                format!("全局快捷键存在冲突：{}", hotkey_errors.join("；")),
+                                "",
+                            );
+                        }
                         if cfg.ui.show_tray_icon && tray.is_none() {
                             let cur_state = build_tray_state(
                                 &coordinator,
@@ -1110,6 +1263,7 @@ fn main() -> ExitCode {
                 mode_label,
                 tray.is_some(),
                 &tray_status_note,
+                &hotkey_errors,
                 &recent_events,
             );
             let report = format_diagnostics_report(&diag);
@@ -1136,6 +1290,7 @@ fn main() -> ExitCode {
                     &mut last_tray_tip,
                     mode_label,
                     &tray_status_note,
+                    &hotkey_errors,
                     ui_theme,
                     ui_accent,
                     &mut desktop_icon_prefs,
@@ -1161,6 +1316,64 @@ fn main() -> ExitCode {
                 desktop_icon_prefs.hide_desktop_icons,
             );
         }
+        DaemonEvent::SystemThemeChanged => {
+            if apply_daynight_if_needed(&mut coordinator, &mut daynight_ctrl, &mut recent_events) {
+                sync_state_transitions(
+                    &mut coordinator,
+                    &mut tray,
+                    &mut recent_events,
+                    &mut last_states,
+                    &mut last_tray_tip,
+                    ui_theme,
+                    ui_accent,
+                    desktop_icon_prefs.hide_desktop_icons,
+                );
+            }
+        }
+        DaemonEvent::HotkeyPressed(hotkey_action) => {
+            match hotkey_action {
+                HotkeyAction::TogglePause => {
+                    let next_pause = !coordinator.is_manual_paused();
+                    let _ = coordinator.handle_command(UiToDaemonCommand::SetManualPause(next_pause));
+                    push_event(
+                        &mut recent_events,
+                        if next_pause { "amber" } else { "green" },
+                        if next_pause {
+                            "已通过全局快捷键手动暂停壁纸"
+                        } else {
+                            "已通过全局快捷键恢复壁纸播放"
+                        },
+                        if next_pause { "解码 0%" } else { "" },
+                    );
+                }
+                HotkeyAction::NextWallpaper => {
+                    trigger_next_wallpaper_now(
+                        "全局快捷键",
+                        &mut coordinator,
+                        &mut playlist_ctrl,
+                        &mut recent_events,
+                    );
+                }
+                HotkeyAction::ToggleDesktopIcons => {
+                    toggle_desktop_icons(
+                        "全局快捷键",
+                        &mut desktop_icon_prefs,
+                        &mut hidden_by_dozewall,
+                        &mut recent_events,
+                    );
+                }
+            }
+            sync_state_transitions(
+                &mut coordinator,
+                &mut tray,
+                &mut recent_events,
+                &mut last_states,
+                &mut last_tray_tip,
+                ui_theme,
+                ui_accent,
+                desktop_icon_prefs.hide_desktop_icons,
+            );
+        }
         DaemonEvent::TrayAction(action) => {
             execute_tray_action(
                 action,
@@ -1171,6 +1384,7 @@ fn main() -> ExitCode {
                 &mut last_tray_tip,
                 mode_label,
                 &tray_status_note,
+                &hotkey_errors,
                 ui_theme,
                 ui_accent,
                 &mut desktop_icon_prefs,
@@ -1179,6 +1393,7 @@ fn main() -> ExitCode {
         }
     });
 
+    unregister_all_global_hotkeys();
     shutdown_double_click_listener();
     if desktop_icon_prefs.restore_on_exit && hidden_by_dozewall {
         let _ = set_desktop_icons_hidden(false);

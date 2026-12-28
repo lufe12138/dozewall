@@ -1038,9 +1038,100 @@ html[data-theme="dark"] .topo-stand-foot { background: #3E4351; }
   border-top: 1px solid var(--border-divider);
 }
 
+/* Day/Night Auto-Switch & Global Hotkeys Extension Controls */
+.daynight-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  padding: 14px 16px 16px;
+}
+.daynight-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+}
+.daynight-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.daynight-preview {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  display: grid;
+  place-items: center;
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+.daynight-preview img,
+.daynight-preview video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.time-range-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.time-input-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.time-input-pill input[type="time"] {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+}
+.hotkey-pill-btn {
+  min-width: 156px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.hotkey-pill-btn:hover {
+  background: var(--bg-elevated-hover);
+  border-color: var(--accent);
+}
+.hotkey-pill-btn.recording {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 @media (max-width: 960px) {
   .gallery-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .health-plate { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .sync-form-grid { grid-template-columns: 1fr; }
   .sync-action-grid { grid-template-columns: 1fr; }
+  .daynight-grid { grid-template-columns: 1fr; }
 }

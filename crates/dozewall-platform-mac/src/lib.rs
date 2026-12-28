@@ -12,6 +12,7 @@ pub mod autostart;
 pub mod credentials;
 pub mod desktop_host;
 pub mod environment_probe;
+pub mod hotkeys;
 pub mod ipc_sock;
 pub mod media_renderer;
 pub mod runtime;

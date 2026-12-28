@@ -121,6 +121,27 @@ pub struct WallpaperSourceConfig {
     pub builtin: bool,
 }
 
+/// 日夜 / 深浅色自动切换壁纸的触发模式（纯本地零联网、零定位隐私）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DayNightMode {
+    /// 跟随操作系统深浅色外观自动切换（Windows 应用主题 / macOS 外观模式）。
+    #[default]
+    SystemTheme,
+    /// 按本地时间段自动切换（如 07:00 日间 / 19:00 夜间）。
+    Schedule,
+}
+
+/// 单条全局快捷键绑定配置（采用系统托管热键，绝不挂载全局键盘钩子）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyBinding {
+    #[serde(default)]
+    pub enabled: bool,
+    /// 平台无关规范组合键文本（如 `"Ctrl+Alt+Shift+P"`）。
+    #[serde(default)]
+    pub shortcut: String,
+}
+
 /// 可选功能扩展开关与参数（未勾选的扩展不加载、不占用后台资源）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionPreferences {
@@ -133,13 +154,37 @@ pub struct ExtensionPreferences {
     /// 是否随机顺序轮播。
     #[serde(default = "default_true")]
     pub playlist_shuffle: bool,
-    /// 预留扩展位：全局快捷键控制。
+    /// 全局快捷键控制扩展是否启用（默认关闭，开启后仅注册系统托管热键）。
     #[serde(default)]
     pub hotkeys_enabled: bool,
-    /// 预留扩展位：日出日落自动切换深浅壁纸。
+    /// 快捷键：暂停 / 恢复动态壁纸。
+    #[serde(default = "default_hotkey_toggle_pause")]
+    pub hotkey_toggle_pause: HotkeyBinding,
+    /// 快捷键：切换下一张本地壁纸。
+    #[serde(default = "default_hotkey_next_wallpaper")]
+    pub hotkey_next_wallpaper: HotkeyBinding,
+    /// 快捷键：隐藏 / 显示桌面图标（仅 Windows 生效）。
+    #[serde(default = "default_hotkey_toggle_icons")]
+    pub hotkey_toggle_icons: HotkeyBinding,
+    /// 日夜 / 深浅色自动切换壁纸扩展是否启用。
     #[serde(default)]
     pub daynight_enabled: bool,
-    /// 预留扩展位：壁纸源与配置备份同步。
+    /// 日夜切换触发方式（跟随系统深浅色 或 按本地时间段）。
+    #[serde(default)]
+    pub daynight_mode: DayNightMode,
+    /// 日间 / 浅色壁纸对应的本地库条目 ID。
+    #[serde(default)]
+    pub daynight_day_wallpaper_id: Option<String>,
+    /// 夜间 / 深色壁纸对应的本地库条目 ID。
+    #[serde(default)]
+    pub daynight_night_wallpaper_id: Option<String>,
+    /// 自定义时间段模式下的日间开始时间（自 00:00 起的分钟数，默认 07:00 = 420）。
+    #[serde(default = "default_day_start_minutes")]
+    pub daynight_day_start_minutes: u16,
+    /// 自定义时间段模式下的夜间开始时间（自 00:00 起的分钟数，默认 19:00 = 1140）。
+    #[serde(default = "default_night_start_minutes")]
+    pub daynight_night_start_minutes: u16,
+    /// 壁纸源与配置备份同步（WebDAV）扩展是否启用。
     #[serde(default)]
     pub sync_enabled: bool,
 }
@@ -151,7 +196,15 @@ impl Default for ExtensionPreferences {
             playlist_interval_minutes: default_playlist_interval(),
             playlist_shuffle: true,
             hotkeys_enabled: false,
+            hotkey_toggle_pause: default_hotkey_toggle_pause(),
+            hotkey_next_wallpaper: default_hotkey_next_wallpaper(),
+            hotkey_toggle_icons: default_hotkey_toggle_icons(),
             daynight_enabled: false,
+            daynight_mode: DayNightMode::default(),
+            daynight_day_wallpaper_id: None,
+            daynight_night_wallpaper_id: None,
+            daynight_day_start_minutes: default_day_start_minutes(),
+            daynight_night_start_minutes: default_night_start_minutes(),
             sync_enabled: false,
         }
     }
@@ -342,6 +395,35 @@ fn default_true() -> bool {
 
 fn default_playlist_interval() -> u32 {
     30
+}
+
+fn default_day_start_minutes() -> u16 {
+    7 * 60
+}
+
+fn default_night_start_minutes() -> u16 {
+    19 * 60
+}
+
+fn default_hotkey_toggle_pause() -> HotkeyBinding {
+    HotkeyBinding {
+        enabled: true,
+        shortcut: "Ctrl+Alt+Shift+P".to_string(),
+    }
+}
+
+fn default_hotkey_next_wallpaper() -> HotkeyBinding {
+    HotkeyBinding {
+        enabled: true,
+        shortcut: "Ctrl+Alt+Shift+N".to_string(),
+    }
+}
+
+fn default_hotkey_toggle_icons() -> HotkeyBinding {
+    HotkeyBinding {
+        enabled: true,
+        shortcut: "Ctrl+Alt+Shift+D".to_string(),
+    }
 }
 
 fn default_update_manifest_url() -> String {
@@ -604,6 +686,13 @@ mod tests {
         assert!(!migrated.desktop_icons.hide_desktop_icons);
         assert!(!migrated.desktop_icons.double_click_toggle);
         assert!(migrated.desktop_icons.restore_on_exit);
+        assert_eq!(migrated.extensions.daynight_mode, DayNightMode::SystemTheme);
+        assert_eq!(migrated.extensions.daynight_day_start_minutes, 420);
+        assert_eq!(migrated.extensions.daynight_night_start_minutes, 1140);
+        assert_eq!(
+            migrated.extensions.hotkey_toggle_pause.shortcut,
+            "Ctrl+Alt+Shift+P"
+        );
         assert!(migrated.sync.auto_sync_on_open);
         assert!(migrated.sync.auto_push_on_change);
 

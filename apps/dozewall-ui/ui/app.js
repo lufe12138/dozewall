@@ -57,7 +57,7 @@
   // ==================== Live Application State ====================
   const state = {
     activeView: "library",
-    version: "0.7.1",
+    version: "0.7.2",
     platform: "windows",
     isInstalledMode: false,
     uninstallMode: "portable",
@@ -101,6 +101,7 @@
     updateProgress: null,
     updateResult: null,
     updateError: null,
+    recordingHotkeyField: null,
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -224,6 +225,8 @@
     power: "智能休眠",
     extensions: "壁纸源与扩展",
     "ext-playlist": "定时轮播",
+    "ext-daynight": "日夜切换",
+    "ext-hotkeys": "全局快捷键",
     "ext-sync": "云端同步",
     general: "通用与外观",
   };
@@ -242,7 +245,13 @@
     if (viewId === "discover" && !state.discoverLoadedOnce) {
       loadDiscoverCatalog();
     }
-    if (viewId === "power" || viewId === "displays" || (viewId === "general" && state.platform !== "macos")) {
+    if (
+      viewId === "power" ||
+      viewId === "displays" ||
+      viewId === "ext-daynight" ||
+      viewId === "ext-hotkeys" ||
+      (viewId === "general" && state.platform !== "macos")
+    ) {
       refreshDaemonState();
     }
   }
@@ -896,8 +905,16 @@
 
     const ext = state.config?.extensions || {};
     $("#nav-ext-playlist").style.display = ext.playlist_enabled ? "flex" : "none";
+    $("#nav-ext-daynight").style.display = ext.daynight_enabled ? "flex" : "none";
+    $("#nav-ext-hotkeys").style.display = ext.hotkeys_enabled ? "flex" : "none";
     $("#nav-ext-sync").style.display = ext.sync_enabled ? "flex" : "none";
     if (!ext.playlist_enabled && state.activeView === "ext-playlist") {
+      switchView("extensions");
+    }
+    if (!ext.daynight_enabled && state.activeView === "ext-daynight") {
+      switchView("extensions");
+    }
+    if (!ext.hotkeys_enabled && state.activeView === "ext-hotkeys") {
       switchView("extensions");
     }
     if (!ext.sync_enabled && state.activeView === "ext-sync") {
@@ -916,22 +933,22 @@
         ready: true,
       },
       {
-        key: "sync_enabled",
-        name: "多设备云端同步（WebDAV）",
-        desc: "连接坚果云、Alist、Nextcloud 或自建 NAS，增量同步配置、动态源与壁纸文件（密码仅存系统凭据库）",
+        key: "daynight_enabled",
+        name: "日夜 / 深浅色自动切换壁纸",
+        desc: "跟随系统深浅色外观或按本地时间段自动切换日间与夜间壁纸（纯本地零联网、免定位）",
         ready: true,
       },
       {
         key: "hotkeys_enabled",
         name: "全局快捷键控制",
-        desc: "规划扩展位：自定义组合键快速暂停壁纸、切换下一张或临时露出桌面",
-        ready: false,
+        desc: "系统内核托管热键（默认关闭、免隐私权限、零键盘钩子），一键暂停、切下一张壁纸或隐藏桌面图标",
+        ready: true,
       },
       {
-        key: "daynight_enabled",
-        name: "日出日落自动切换深浅壁纸",
-        desc: "规划扩展位：跟随系统深浅外观或当地时间自动切换日间与夜间壁纸",
-        ready: false,
+        key: "sync_enabled",
+        name: "多设备云端同步（WebDAV）",
+        desc: "连接坚果云、Alist、Nextcloud 或自建 NAS，增量同步配置、动态源与壁纸文件（密码仅存系统凭据库）",
+        ready: true,
       },
     ];
 
@@ -944,12 +961,11 @@
         <div class="row-text">
           <div class="row-title">
             <span>${m.name}</span>
-            ${!m.ready ? `<span class="inline-pill">后续版本</span>` : ""}
           </div>
           <div class="row-desc">${m.desc}</div>
         </div>
         <label class="switch">
-          <input type="checkbox" ${ext[m.key] ? "checked" : ""} ${!m.ready ? "disabled" : ""} data-ext-key="${m.key}" />
+          <input type="checkbox" ${ext[m.key] ? "checked" : ""} data-ext-key="${m.key}" />
           <span class="slider"></span>
         </label>
       `;
@@ -959,14 +975,179 @@
         try {
           const res = await invoke("update_extensions", nextExt);
           if (res?.config) state.config = res.config;
+          if (res?.diagnostics) state.diagnostics = res.diagnostics;
           renderExtensionsView();
           showToast(`扩展「${m.name}」已${e.target.checked ? "启用并挂载" : "停用并卸载"}`);
         } catch (err) {
+          e.target.checked = !e.target.checked;
           showToast(`更新扩展失败：${err.message}`);
         }
       });
       extList.appendChild(row);
     });
+
+    renderDayNightView();
+    renderHotkeysView();
+  }
+
+  function minutesToTimeStr(totalMinutes) {
+    const clamped = ((Number(totalMinutes) || 0) % 1440 + 1440) % 1440;
+    const hh = String(Math.floor(clamped / 60)).padStart(2, "0");
+    const mm = String(clamped % 60).padStart(2, "0");
+    return `${hh}:${mm}`;
+  }
+
+  function timeStrToMinutes(raw, fallback) {
+    const m = /^(\d{1,2}):(\d{2})$/.exec((raw || "").trim());
+    if (!m) return fallback;
+    const h = Number(m[1]);
+    const min = Number(m[2]);
+    if (h < 0 || h > 23 || min < 0 || min > 59) return fallback;
+    return h * 60 + min;
+  }
+
+  function hydrateDayNightTimeInputs() {
+    const ext = state.config?.extensions || {};
+    const dayInput = $("#daynight-day-time");
+    const nightInput = $("#daynight-night-time");
+    if (dayInput) dayInput.value = minutesToTimeStr(ext.daynight_day_start_minutes ?? 420);
+    if (nightInput) nightInput.value = minutesToTimeStr(ext.daynight_night_start_minutes ?? 1140);
+  }
+
+  function populateDayNightSelect(selectEl, selectedId, previewEl, kindPillEl) {
+    if (!selectEl) return;
+    const lib = getLibrary();
+    const desiredVal = selectedId || "";
+    const sig = lib.map((w) => `${w.id}:${w.title}`).join("|");
+    if (selectEl.dataset.libSig !== sig) {
+      selectEl.innerHTML =
+        `<option value="">— 暂不指定（保持当前壁纸）—</option>` +
+        lib
+          .map(
+            (w) =>
+              `<option value="${escapeHtml(w.id)}">${escapeHtml(w.title)} (${
+                w.kind === "video" ? "动态视频" : "静态图片"
+              })</option>`
+          )
+          .join("");
+      selectEl.dataset.libSig = sig;
+    }
+    selectEl.value = lib.some((w) => w.id === desiredVal) ? desiredVal : "";
+
+    const matched = lib.find((w) => w.id === selectEl.value) || null;
+    if (kindPillEl) {
+      kindPillEl.textContent = matched
+        ? matched.kind === "video"
+          ? "动态视频"
+          : "静态图片"
+        : "未指定";
+      kindPillEl.className = `inline-pill${matched ? " ok" : ""}`;
+    }
+    if (previewEl) {
+      previewEl.innerHTML = matched
+        ? buildLocalMediaPreviewHtml(matched)
+        : `<span>${lib.length === 0 ? "本地壁纸库为空，请先导入或下载壁纸" : "请从下方挑选一份本地壁纸"}</span>`;
+    }
+  }
+
+  function renderDayNightView() {
+    if (!state.config) return;
+    const ext = state.config.extensions || {};
+    const mode = ext.daynight_mode === "schedule" ? "schedule" : "system_theme";
+    $$("#daynight-mode-seg .seg-btn").forEach((b) =>
+      b.classList.toggle("active", b.dataset.dnMode === mode)
+    );
+    const schedRow = $("#daynight-schedule-row");
+    if (schedRow) {
+      schedRow.style.display = mode === "schedule" ? "flex" : "none";
+    }
+    const pill = $("#daynight-status-pill");
+    if (pill) {
+      if (mode === "system_theme") {
+        if (typeof state.diagnostics?.system_dark_mode === "boolean") {
+          pill.textContent = state.diagnostics.system_dark_mode
+            ? "当前系统：深色外观"
+            : "当前系统：浅色外观";
+        } else {
+          pill.textContent = "跟随系统深浅色";
+        }
+      } else {
+        pill.textContent = `日间 ${minutesToTimeStr(
+          ext.daynight_day_start_minutes ?? 420
+        )} · 夜间 ${minutesToTimeStr(ext.daynight_night_start_minutes ?? 1140)}`;
+      }
+    }
+    populateDayNightSelect(
+      $("#daynight-day-select"),
+      ext.daynight_day_wallpaper_id,
+      $("#daynight-day-preview"),
+      $("#daynight-day-kind-pill")
+    );
+    populateDayNightSelect(
+      $("#daynight-night-select"),
+      ext.daynight_night_wallpaper_id,
+      $("#daynight-night-preview"),
+      $("#daynight-night-kind-pill")
+    );
+  }
+
+  function formatHotkeyDisplay(canonical) {
+    const raw = (canonical || "").trim();
+    if (!raw) return "未设置";
+    const isMac = state.platform === "macos";
+    return raw
+      .split("+")
+      .map((part) => {
+        const u = part.trim().toUpperCase();
+        if (u === "CTRL") return isMac ? "⌃ Control" : "Ctrl";
+        if (u === "ALT") return isMac ? "⌥ Option" : "Alt";
+        if (u === "SHIFT") return isMac ? "⇧ Shift" : "Shift";
+        if (u === "META") return isMac ? "⌘ Cmd" : "Win";
+        if (u === "SPACE") return "Space";
+        return part.trim();
+      })
+      .join(" + ");
+  }
+
+  function renderHotkeysView() {
+    if (!state.config) return;
+    const ext = state.config.extensions || {};
+    const isMac = state.platform === "macos";
+    const iconsRow = $("#hk-row-icons");
+    if (iconsRow) iconsRow.style.display = isMac ? "none" : "flex";
+
+    const bindings = [
+      ["hotkey_toggle_pause", "#hk-btn-pause", "#hk-en-pause", "Ctrl+Alt+Shift+P"],
+      ["hotkey_next_wallpaper", "#hk-btn-next", "#hk-en-next", "Ctrl+Alt+Shift+N"],
+      ["hotkey_toggle_icons", "#hk-btn-icons", "#hk-en-icons", "Ctrl+Alt+Shift+D"],
+    ];
+    bindings.forEach(([field, btnSel, enSel, fallback]) => {
+      const b = ext[field] || { enabled: true, shortcut: fallback };
+      const btn = $(btnSel);
+      const chk = $(enSel);
+      if (btn) {
+        const isRec = state.recordingHotkeyField === field;
+        btn.classList.toggle("recording", isRec);
+        btn.textContent = isRec ? "按下新组合键（Esc 取消）..." : formatHotkeyDisplay(b.shortcut || fallback);
+      }
+      if (chk) chk.checked = Boolean(b.enabled);
+    });
+
+    const errors = state.diagnostics?.hotkey_errors || [];
+    const fb = $("#hotkeys-feedback-banner");
+    if (errors.length > 0) {
+      renderFeedbackBanner(fb, {
+        tone: "err",
+        message: `以下快捷键注册冲突或无效：${errors.join("；")}`,
+      });
+    } else if (state.daemonOnline && ext.hotkeys_enabled) {
+      renderFeedbackBanner(fb, {
+        tone: "ok",
+        message: "已启用的系统托管快捷键全部生效（零全局键盘钩子，不记录按键、无隐私权限弹窗）。",
+      });
+    } else {
+      renderFeedbackBanner(fb, null);
+    }
   }
 
   function renderGeneralView() {
@@ -1731,6 +1912,154 @@
     }
   });
 
+  // Day/Night Auto-Switch extension controls
+  async function saveExtensionsPatch(patch, toastMsg) {
+    if (!state.config) return;
+    const nextExt = { ...state.config.extensions, ...patch };
+    try {
+      const res = await invoke("update_extensions", nextExt);
+      if (res?.config) state.config = res.config;
+      if (res?.diagnostics) state.diagnostics = res.diagnostics;
+      renderAll();
+      if (toastMsg) showToast(toastMsg);
+    } catch (err) {
+      renderExtensionsView();
+      showToast(`保存扩展设置失败：${err.message}`);
+    }
+  }
+
+  $$("#daynight-mode-seg .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.dnMode;
+      saveExtensionsPatch(
+        { daynight_mode: mode },
+        mode === "system_theme" ? "已切换为跟随系统深浅色自动换壁纸" : "已切换为按本地时间段自动换壁纸"
+      );
+    });
+  });
+
+  $("#daynight-save-time-btn").addEventListener("click", async () => {
+    const dayMin = timeStrToMinutes($("#daynight-day-time").value, 420);
+    const nightMin = timeStrToMinutes($("#daynight-night-time").value, 1140);
+    if (dayMin === nightMin) {
+      showToast("日间与夜间开始时间不能完全相同");
+      return;
+    }
+    await saveExtensionsPatch(
+      {
+        daynight_day_start_minutes: dayMin,
+        daynight_night_start_minutes: nightMin,
+      },
+      `已保存日夜时段：日间 ${minutesToTimeStr(dayMin)} / 夜间 ${minutesToTimeStr(nightMin)}`
+    );
+    hydrateDayNightTimeInputs();
+  });
+
+  $("#daynight-day-select").addEventListener("change", (e) => {
+    const val = e.target.value || null;
+    saveExtensionsPatch(
+      { daynight_day_wallpaper_id: val },
+      val ? "已更新日间 / 浅色壁纸" : "已清除日间壁纸绑定"
+    );
+  });
+
+  $("#daynight-night-select").addEventListener("change", (e) => {
+    const val = e.target.value || null;
+    saveExtensionsPatch(
+      { daynight_night_wallpaper_id: val },
+      val ? "已更新夜间 / 深色壁纸" : "已清除夜间壁纸绑定"
+    );
+  });
+
+  // Global Hotkeys extension controls (Click-to-Record)
+  function mapKeyEventToCanonicalMainKey(e) {
+    const code = e.code || "";
+    if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+    if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+    if (/^F([1-9]|1[0-2])$/.test(code)) return code;
+    if (code === "Space") return "Space";
+    if (code === "ArrowUp") return "Up";
+    if (code === "ArrowDown") return "Down";
+    if (code === "ArrowLeft") return "Left";
+    if (code === "ArrowRight") return "Right";
+    return null;
+  }
+
+  $$("[data-hk-key]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const field = btn.dataset.hkKey;
+      state.recordingHotkeyField = state.recordingHotkeyField === field ? null : field;
+      renderHotkeysView();
+    });
+  });
+
+  $$("[data-hk-enable]").forEach((chk) => {
+    chk.addEventListener("change", (e) => {
+      if (!state.config) return;
+      const field = chk.dataset.hkEnable;
+      const prev = state.config.extensions?.[field] || { enabled: true, shortcut: "" };
+      saveExtensionsPatch(
+        { [field]: { ...prev, enabled: e.target.checked } },
+        e.target.checked ? "已启用该全局快捷键" : "已停用该全局快捷键"
+      );
+    });
+  });
+
+  $("#hk-reset-btn").addEventListener("click", () => {
+    state.recordingHotkeyField = null;
+    saveExtensionsPatch(
+      {
+        hotkey_toggle_pause: { enabled: true, shortcut: "Ctrl+Alt+Shift+P" },
+        hotkey_next_wallpaper: { enabled: true, shortcut: "Ctrl+Alt+Shift+N" },
+        hotkey_toggle_icons: { enabled: true, shortcut: "Ctrl+Alt+Shift+D" },
+      },
+      "已恢复默认防冲突快捷键组合"
+    );
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (!state.recordingHotkeyField) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (e.key === "Escape") {
+      state.recordingHotkeyField = null;
+      renderHotkeysView();
+      return;
+    }
+
+    // 仅按下单独修饰键时等待主按键
+    if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) {
+      return;
+    }
+
+    const mainKey = mapKeyEventToCanonicalMainKey(e);
+    if (!mainKey) {
+      showToast("仅支持字母 A-Z、数字 0-9、F1-F12、空格或方向键");
+      return;
+    }
+    if (!e.ctrlKey && !e.altKey && !e.metaKey) {
+      showToast("为防干扰打字，请至少同时按住 Ctrl、Alt/Option 或 Cmd/Win 之一");
+      return;
+    }
+
+    const parts = [];
+    if (e.ctrlKey) parts.push("Ctrl");
+    if (e.altKey) parts.push("Alt");
+    if (e.shiftKey) parts.push("Shift");
+    if (e.metaKey) parts.push("Meta");
+    parts.push(mainKey);
+    const combo = parts.join("+");
+
+    const field = state.recordingHotkeyField;
+    state.recordingHotkeyField = null;
+    const prev = state.config?.extensions?.[field] || { enabled: true, shortcut: combo };
+    saveExtensionsPatch(
+      { [field]: { ...prev, enabled: true, shortcut: combo } },
+      `已更新快捷键：${formatHotkeyDisplay(combo)}`
+    );
+  });
+
   // General & Appearance controls
   $$("#theme-picker .theme-opt").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -2423,7 +2752,7 @@
   async function bootstrap() {
     try {
       const data = await invoke("bootstrap");
-      state.version = data.version || "0.7.1";
+      state.version = data.version || "0.7.2";
       state.platform = data.platform || "windows";
       state.isInstalledMode = Boolean(data.is_installed_mode);
       state.uninstallMode = data.uninstall_mode || "portable";
@@ -2442,6 +2771,7 @@
       syncDraftFromSelectedDisplay();
       hydrateSyncFormInputs();
       hydrateUpdateManifestInput();
+      hydrateDayNightTimeInputs();
       renderAll();
 
       if (state.config && !state.config.onboarding_completed) {

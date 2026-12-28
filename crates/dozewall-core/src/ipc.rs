@@ -105,6 +105,12 @@ pub struct DaemonDiagnostics {
     /// Windows 本机桌面图标当前真实隐藏状态（`None` 表示当前平台不支持或桌面尚未就绪）。
     #[serde(default)]
     pub desktop_icons_hidden: Option<bool>,
+    /// 操作系统当前是否处于深色外观模式（供「日夜 / 深浅色自动切换」界面展示实时状态）。
+    #[serde(default)]
+    pub system_dark_mode: Option<bool>,
+    /// 最近一次注册全局快捷键时遇到的冲突或失败提示（空表示全部注册成功或扩展未启用）。
+    #[serde(default)]
+    pub hotkey_errors: Vec<String>,
     pub policy: PowerPolicy,
     pub displays: Vec<DisplayStatusSnapshot>,
     pub video_metrics: Vec<DisplayVideoMetrics>,
