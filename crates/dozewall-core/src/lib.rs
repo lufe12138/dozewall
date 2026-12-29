@@ -9,5 +9,6 @@ pub mod debounce;
 pub mod hotkeys;
 pub mod ipc;
 pub mod layout;
+pub mod logging;
 pub mod model;
 pub mod traits;

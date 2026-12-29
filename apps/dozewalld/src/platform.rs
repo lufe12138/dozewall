@@ -83,8 +83,8 @@ mod imp {
     use dozewall_platform_mac::media_renderer::MacMediaRenderer;
     use dozewall_platform_mac::runtime::{MacDesktopEvent, MacProcessGuard};
     pub use dozewall_platform_mac::runtime::{
-        SingleInstanceGuard, close_sibling_ui_windows, is_system_dark_mode, local_minutes_of_day,
-        local_time_hms, query_process_memory_snapshot, request_quit,
+        SingleInstanceGuard, close_sibling_ui_windows, is_system_dark_mode, local_datetime_ymdhms,
+        local_minutes_of_day, local_time_hms, query_process_memory_snapshot, request_quit,
         schedule_diagnostics_snapshot_ms, spawn_sibling_executable, try_attach_parent_console,
     };
     use dozewall_platform_mac::tray::{MacSystemTray, MacTrayState, TrayMenuAction};
@@ -265,8 +265,8 @@ mod imp {
     use dozewall_platform_win::media_renderer::WinMediaRenderer;
     use dozewall_platform_win::runtime::{WinDesktopEvent, WinProcessGuard};
     pub use dozewall_platform_win::runtime::{
-        SingleInstanceGuard, close_sibling_ui_windows, is_system_dark_mode, local_minutes_of_day,
-        local_time_hms, query_process_memory_snapshot, request_quit,
+        SingleInstanceGuard, close_sibling_ui_windows, is_system_dark_mode, local_datetime_ymdhms,
+        local_minutes_of_day, local_time_hms, query_process_memory_snapshot, request_quit,
         schedule_diagnostics_snapshot_ms, spawn_sibling_executable, try_attach_parent_console,
     };
     pub use dozewall_platform_win::system_wallpaper::WinSystemWallpaperSync as SystemWallpaperSync;

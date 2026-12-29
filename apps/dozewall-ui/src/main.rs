@@ -194,6 +194,18 @@ fn handle_custom_protocol(
 }
 
 fn main() {
+    dozewall_core::logging::install_panic_log_hook("dozewall-ui");
+    dozewall_core::logging::append_default_log(
+        "dozewall-ui",
+        dozewall_core::logging::LogLevel::Info,
+        &platform::local_datetime_ymdhms(),
+        &format!(
+            "管理中心启动 v{} ({}/{})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    );
     let state = Arc::new(UiAppState::load());
     let event_loop = EventLoopBuilder::<UiHostEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();

@@ -297,6 +297,23 @@ pub fn local_time_hms() -> String {
     }
 }
 
+/// 获取本地 `YYYY-MM-DD HH:MM:SS` 日期时间戳（供持久化滚动日志落盘使用）。
+pub fn local_datetime_ymdhms() -> String {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let st = GetLocalTime();
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        dozewall_core::logging::utc_datetime_ymdhms()
+    }
+}
+
 /// 返回本地当前时间距离今日 00:00 的分钟数（`0..1440`，供日夜定时切换扩展纯本地判断）。
 pub fn local_minutes_of_day() -> u16 {
     #[cfg(target_os = "windows")]

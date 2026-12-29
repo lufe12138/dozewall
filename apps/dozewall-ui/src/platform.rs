@@ -10,7 +10,7 @@ pub use dozewall_platform_mac::credentials::{
 pub use dozewall_platform_mac::ipc_sock::send_ipc_command;
 #[cfg(target_os = "macos")]
 pub use dozewall_platform_mac::runtime::{
-    install_ui_standard_menu, move_path_to_trash, spawn_sibling_executable,
+    install_ui_standard_menu, local_datetime_ymdhms, move_path_to_trash, spawn_sibling_executable,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -22,7 +22,7 @@ pub use dozewall_platform_win::credentials::{
 #[cfg(not(target_os = "macos"))]
 pub use dozewall_platform_win::ipc_pipe::send_ipc_command;
 #[cfg(not(target_os = "macos"))]
-pub use dozewall_platform_win::runtime::spawn_sibling_executable;
+pub use dozewall_platform_win::runtime::{local_datetime_ymdhms, spawn_sibling_executable};
 
 #[cfg(not(target_os = "macos"))]
 pub fn install_ui_standard_menu() {}

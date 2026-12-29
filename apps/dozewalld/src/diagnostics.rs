@@ -2,17 +2,19 @@
 
 use std::collections::VecDeque;
 
+use dozewall_core::config::logs_dir;
 use dozewall_core::coordinator::WallpaperCoordinator;
 use dozewall_core::ipc::{
     DaemonDiagnostics, DaemonEventEntry, DaemonResponse, DisplayStatusSnapshot,
     DisplayVideoMetrics, UiToDaemonCommand,
 };
+use dozewall_core::logging::{LogLevel, append_default_log, read_component_tail_lines};
 use dozewall_core::model::{RenderState, ResourceState};
 use dozewall_core::traits::{DesktopLayerHost, EnvironmentProbe};
 
 use crate::platform::{
-    PlatformRenderer, is_desktop_icons_hidden, is_system_dark_mode, local_time_hms,
-    query_process_memory_snapshot, renderer_video_diagnostics,
+    PlatformRenderer, is_desktop_icons_hidden, is_system_dark_mode, local_datetime_ymdhms,
+    local_time_hms, query_process_memory_snapshot, renderer_video_diagnostics,
 };
 
 pub const MAX_RECENT_EVENTS: usize = 16;
@@ -28,13 +30,23 @@ pub fn push_event(
     metric: impl Into<String>,
 ) {
     let time = local_time_hms();
+    let datetime = local_datetime_ymdhms();
     let msg = message.into();
     let met = metric.into();
-    if met.is_empty() {
-        println!("[{time}] {msg}");
+    let formatted_line = if met.is_empty() {
+        msg.clone()
     } else {
-        println!("[{time}] {msg} ({met})");
-    }
+        format!("{msg} ({met})")
+    };
+    println!("[{time}] {formatted_line}");
+
+    let level = match tone {
+        "red" => LogLevel::Error,
+        "amber" => LogLevel::Warn,
+        _ => LogLevel::Info,
+    };
+    append_default_log("dozewalld", level, &datetime, &formatted_line);
+
     if log.len() >= MAX_RECENT_EVENTS {
         log.pop_front();
     }
@@ -169,10 +181,18 @@ where
     }
 }
 
-/// 将结构化体检结果格式化为可读文本（供原生托盘弹窗与命令行诊断输出）。
+/// 将结构化诊断状态与持久化滚动日志格式化为可读文本（供原生托盘弹窗与命令行排障输出）。
 pub fn format_diagnostics_report(diag: &DaemonDiagnostics) -> String {
     let mut lines = Vec::new();
+    let log_dir = logs_dir();
+    lines.push(format!(
+        "DozeWall 版本: v{} ({}/{})",
+        diag.daemon_version,
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
     lines.push(format!("桌面夹层挂载模式: {}", diag.desktop_mode_label));
+    lines.push(format!("日志存储目录: {}", log_dir.display()));
     lines.push(format!(
         "省电策略: 遮挡暂停={} | 游戏释放显存={} | 省电模式暂停={} | 手动暂停={}",
         if diag.policy.pause_when_occluded { "开" } else { "关" },
@@ -184,6 +204,12 @@ pub fn format_diagnostics_report(diag: &DaemonDiagnostics) -> String {
         lines.push(format!(
             "Windows 桌面图标: {}",
             if icons_hidden { "已隐藏" } else { "显示中" }
+        ));
+    }
+    if !diag.hotkey_errors.is_empty() {
+        lines.push(format!(
+            "全局快捷键冲突: {}",
+            diag.hotkey_errors.join("；")
         ));
     }
 
@@ -251,9 +277,13 @@ pub fn format_diagnostics_report(diag: &DaemonDiagnostics) -> String {
         }
     }
 
-    if !diag.recent_events.is_empty() {
-        lines.push("\n--- 最近运行记录 ---".to_string());
-        for ev in &diag.recent_events {
+    let persistent_tail = read_component_tail_lines(&log_dir, "dozewalld", 20);
+    if !persistent_tail.is_empty() {
+        lines.push("\n--- 最近持久化运行日志（最新 20 条）---".to_string());
+        lines.extend(persistent_tail);
+    } else if !diag.recent_events.is_empty() {
+        lines.push("\n--- 最近运行日志 ---".to_string());
+        for ev in diag.recent_events.iter().rev() {
             if ev.metric.is_empty() {
                 lines.push(format!("[{}] {}", ev.time, ev.message));
             } else {
@@ -262,6 +292,11 @@ pub fn format_diagnostics_report(diag: &DaemonDiagnostics) -> String {
         }
     }
 
-    lines.push("\n提示：按 Ctrl + C 可一键复制本窗口全部体检内容。".to_string());
+    let copy_hint = if cfg!(target_os = "macos") {
+        "提示：可在管理中心「智能休眠 → 诊断与运行日志」一键复制或导出完整排障日志。"
+    } else {
+        "提示：按 Ctrl + C 可直接复制本弹窗全部诊断日志，或在管理中心一键导出。"
+    };
+    lines.push(format!("\n{copy_hint}"));
     lines.join("\n")
 }

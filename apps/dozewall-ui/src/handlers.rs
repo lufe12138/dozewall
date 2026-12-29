@@ -8,11 +8,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use dozewall_core::config::{
     AppConfig, DEFAULT_UPDATE_MANIFEST_URL, DesktopIconPreferences, ExtensionPreferences,
     LocalWallpaperItem, SyncPreferences, UiPreferences, UpdatePreferences, WallpaperSourceConfig,
-    WallpaperSourceKind, app_data_dir, thumbnail_cache_dir, updates_download_dir,
+    WallpaperSourceKind, app_data_dir, logs_dir, thumbnail_cache_dir, updates_download_dir,
     wallpapers_download_dir,
 };
 use dozewall_core::ipc::{DaemonDiagnostics, DaemonResponse, UiToDaemonCommand};
-use dozewall_core::model::{DisplayId, PowerPolicy, ScaleMode, WallpaperAsset, WallpaperKind};
+use dozewall_core::logging::{
+    LogLevel, append_default_log, clear_log_files, compute_logs_size_bytes,
+    read_merged_recent_logs,
+};
+use dozewall_core::model::{
+    DisplayId, PowerPolicy, RenderState, ResourceState, ScaleMode, WallpaperAsset, WallpaperKind,
+};
 use dozewall_sources::downloader::download_remote_wallpaper;
 use dozewall_sources::{RemoteWallpaperItem, SourceRegistry, validate_public_http_url};
 use dozewall_sync::webdav::{WebDavAccount, normalize_webdav_folder_url};
@@ -34,7 +40,7 @@ use crate::library::{
 };
 use crate::platform::{
     WEBDAV_CREDENTIAL_TARGET, delete_secret, has_secret, is_autostart_enabled, load_secret,
-    save_secret, set_autostart_enabled,
+    local_datetime_ymdhms, save_secret, set_autostart_enabled,
 };
 use crate::rpc::{UiHostEvent, UiPushEvent, UiRpcRequest, UiRpcResponse};
 use crate::uninstall::{detect_uninstall_mode, perform_uninstall};
@@ -234,14 +240,20 @@ fn dispatch_action(
             )
         }
         "start_daemon" => match start_daemon_and_wait() {
-            Ok(diag) => UiRpcResponse::ok(
-                req.id,
-                json!({
-                    "daemon_online": diag.is_some(),
-                    "diagnostics": diag,
-                }),
-            ),
-            Err(err) => UiRpcResponse::err(req.id, err),
+            Ok(diag) => {
+                ui_log(LogLevel::Info, "通过管理中心成功拉起后台守护 dozewalld");
+                UiRpcResponse::ok(
+                    req.id,
+                    json!({
+                        "daemon_online": diag.is_some(),
+                        "diagnostics": diag,
+                    }),
+                )
+            }
+            Err(err) => {
+                ui_log(LogLevel::Error, &format!("拉起后台守护失败: {err}"));
+                UiRpcResponse::err(req.id, err)
+            }
         },
         "shutdown_daemon" => match send_command(&UiToDaemonCommand::ShutdownDaemon) {
             Ok(DaemonResponse::Ack) => UiRpcResponse::ok(req.id, json!({ "daemon_online": false })),
@@ -297,6 +309,10 @@ fn dispatch_action(
         "run_webdav_sync" => handle_run_webdav_sync(state, req, proxy),
         "set_autostart" => handle_set_autostart(state, req),
         "uninstall_app" => handle_uninstall_app(req, proxy),
+        "get_diagnostics_bundle" => handle_get_diagnostics_bundle(state, req),
+        "export_diagnostics_report" => handle_export_diagnostics_report(state, req),
+        "open_logs_dir" => handle_open_logs_dir(req),
+        "clear_logs" => handle_clear_logs(req),
         "clear_cache" => match clear_thumbnail_cache() {
             Ok(freed) => UiRpcResponse::ok(
                 req.id,
@@ -1191,8 +1207,15 @@ fn handle_test_webdav_connection(state: &UiAppState, req: &UiRpcRequest) -> UiRp
     let tested_url = account.base_url.clone();
 
     match test_webdav_account(account) {
-        Ok(()) => UiRpcResponse::ok(req.id, json!({ "ok": true, "endpoint_url": tested_url })),
-        Err(err) => UiRpcResponse::err(req.id, err.to_string()),
+        Ok(()) => {
+            ui_log(LogLevel::Info, "WebDAV 连接测试通过");
+            UiRpcResponse::ok(req.id, json!({ "ok": true, "endpoint_url": tested_url }))
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            ui_log(LogLevel::Warn, &format!("WebDAV 连接测试失败: {msg}"));
+            UiRpcResponse::err(req.id, msg)
+        }
     }
 }
 
@@ -1238,8 +1261,15 @@ fn handle_run_webdav_sync(
             payload: serde_json::to_value(progress).unwrap_or_default(),
         }));
     }) {
-        Ok(r) => r,
-        Err(err) => return UiRpcResponse::err(req.id, err.to_string()),
+        Ok(r) => {
+            ui_log(LogLevel::Info, &format!("WebDAV 同步完成: {}", r.summary));
+            r
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            ui_log(LogLevel::Error, &format!("WebDAV 同步失败: {msg}"));
+            return UiRpcResponse::err(req.id, msg);
+        }
     };
 
     // 仅在同步验证成功后才把本次新输入的密码持久化到系统凭据管理器，避免输错时覆盖原有效密码
@@ -1297,4 +1327,245 @@ fn handle_run_webdav_sync(
             "diagnostics": query_live_diagnostics(),
         }),
     )
+}
+
+fn ui_log(level: LogLevel, message: &str) {
+    append_default_log("dozewall-ui", level, &local_datetime_ymdhms(), message);
+}
+
+fn bytes_to_mb_f64(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+fn render_state_cn(state: RenderState, manual_paused: bool) -> &'static str {
+    match state {
+        RenderState::Playing => "播放中",
+        RenderState::PausedKeepFrame if manual_paused => "手动暂停保帧",
+        RenderState::PausedKeepFrame => "静态/省电保帧",
+        RenderState::SuspendedZeroVram => "深度休眠（已释放显存）",
+    }
+}
+
+fn resource_state_cn(state: &ResourceState) -> String {
+    match state {
+        ResourceState::Released => "已释放".to_string(),
+        ResourceState::Loading { request_id } => format!("异步加载中 (#{request_id})"),
+        ResourceState::Ready => "已就绪".to_string(),
+        ResourceState::Failed {
+            error,
+            retry_count,
+            retries_exhausted,
+        } => {
+            let suffix = if *retries_exhausted {
+                "已停重试"
+            } else {
+                "待重试"
+            };
+            format!("失败({suffix}, 已重试 {retry_count} 次): {}", error.reason)
+        }
+    }
+}
+
+/// 生成面向 Bug 反馈与排障的完整脱敏诊断文本（不含任何密码、账号或敏感目录隐私）。
+fn build_diagnostics_report_text(
+    cfg: &AppConfig,
+    diag: Option<&DaemonDiagnostics>,
+    merged_logs: &[String],
+) -> String {
+    let mut lines = Vec::new();
+    lines.push("================ DozeWall 诊断与排障报告 ================".to_string());
+    lines.push(format!("生成时间: {}", local_datetime_ymdhms()));
+    lines.push(format!(
+        "管理界面版本: v{} ({}/{}) | 安装形态: {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        detect_uninstall_mode()
+    ));
+
+    if let Some(d) = diag {
+        lines.push(format!(
+            "后台守护状态: 在线 (v{}) | 桌面挂载模式: {}",
+            d.daemon_version, d.desktop_mode_label
+        ));
+        lines.push(format!(
+            "省电策略: 遮挡暂停={} | 全屏释放显存={} | 省电保帧={} | 手动暂停={}",
+            if d.policy.pause_when_occluded { "开" } else { "关" },
+            if d.policy.release_vram_on_fullscreen_game { "开" } else { "关" },
+            if d.policy.pause_on_battery_saver { "开" } else { "关" },
+            if d.manual_paused { "是" } else { "否" }
+        ));
+        if cfg!(target_os = "windows") {
+            let icons_str = match d.desktop_icons_hidden {
+                Some(true) => "已隐藏",
+                Some(false) => "显示中",
+                None => "未探测",
+            };
+            lines.push(format!(
+                "Windows 特性: 桌面图标={icons_str} | 双击空白切换={} | 静态图同步系统桌面={}",
+                if cfg.desktop_icons.double_click_toggle { "开" } else { "关" },
+                if cfg.sync_static_to_system_wallpaper { "开" } else { "关" }
+            ));
+        }
+        if !d.hotkey_errors.is_empty() {
+            lines.push(format!("全局快捷键冲突: {}", d.hotkey_errors.join("；")));
+        }
+        let pws = d
+            .daemon_private_working_set_bytes
+            .map(|b| format!("{:.1} MB", bytes_to_mb_f64(b)))
+            .unwrap_or_else(|| "不支持".to_string());
+        lines.push(format!(
+            "主守护内存 (dozewalld): 专用工作集={pws} | 总工作集={:.1} MB | 专用提交={:.1} MB",
+            bytes_to_mb_f64(d.daemon_working_set_bytes),
+            bytes_to_mb_f64(d.daemon_private_commit_bytes)
+        ));
+
+        for snap in &d.displays {
+            let disp = &snap.display;
+            let wp_label = snap
+                .desired_wallpaper
+                .as_ref()
+                .map(|w| {
+                    let kind = match w.kind {
+                        WallpaperKind::StaticImage => "静态图",
+                        WallpaperKind::Video { .. } => "动态视频",
+                    };
+                    let name = w
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("unknown");
+                    format!("{kind} ({name}, {:?})", w.scale_mode)
+                })
+                .unwrap_or_else(|| "未设置".to_string());
+            lines.push(format!(
+                "\n[屏幕 #{}] {} ({}x{}, {}) | 壁纸: {} | 目标: {} | 资源: {}",
+                disp.display_index,
+                disp.name,
+                disp.bounds.width,
+                disp.bounds.height,
+                if disp.is_primary { "主屏" } else { "副屏" },
+                wp_label,
+                render_state_cn(snap.target_state, d.manual_paused),
+                resource_state_cn(&snap.resource_state)
+            ));
+            if let Some(vm) = d.video_metrics.iter().find(|m| m.display_id == disp.id) {
+                let res = vm
+                    .native_size
+                    .map(|(w, h)| format!("{w}x{h}"))
+                    .unwrap_or_else(|| "未知".to_string());
+                let wpws = vm
+                    .worker_private_working_set_bytes
+                    .map(|b| format!("{:.1} MB", bytes_to_mb_f64(b)))
+                    .unwrap_or_else(|| "未知".to_string());
+                let local_v = vm
+                    .gpu_local_usage_bytes
+                    .map(|b| format!("{:.1} MB", bytes_to_mb_f64(b)))
+                    .unwrap_or_else(|| "未知".to_string());
+                let shared_v = vm
+                    .gpu_non_local_usage_bytes
+                    .map(|b| format!("{:.1} MB", bytes_to_mb_f64(b)))
+                    .unwrap_or_else(|| "未知".to_string());
+                lines.push(format!(
+                    "  解码子进程: PID {:?} | 内存={wpws} | 内核={} | 源分辨率={res} -> {}x{}",
+                    vm.worker_pid, vm.engine_label, vm.target_size.0, vm.target_size.1
+                ));
+                lines.push(format!(
+                    "  显卡与显存: {} | 专用显存={local_v} | 共享显存={shared_v}",
+                    vm.gpu_name.as_deref().unwrap_or("未知显卡")
+                ));
+            }
+        }
+    } else {
+        lines.push("后台守护状态: 未运行或暂未连接".to_string());
+    }
+
+    lines.push(format!(
+        "\n---------------- 持久化运行日志（最新 {} 条，已自动脱敏） ----------------",
+        merged_logs.len()
+    ));
+    if merged_logs.is_empty() {
+        lines.push("(暂无持久化运行日志)".to_string());
+    } else {
+        // 报告文本按时间正序输出，便于开发者顺着复现时间线排查
+        for line in merged_logs.iter().rev() {
+            lines.push(line.clone());
+        }
+    }
+    lines.push("=========================================================".to_string());
+    lines.join("\n")
+}
+
+fn handle_get_diagnostics_bundle(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResponse {
+    let dir = logs_dir();
+    let cfg = state.snapshot_config();
+    let diag = query_live_diagnostics();
+    let merged_logs = read_merged_recent_logs(&dir, 120);
+    let report_text = build_diagnostics_report_text(&cfg, diag.as_ref(), &merged_logs);
+    let logs_bytes = compute_logs_size_bytes(&dir);
+
+    UiRpcResponse::ok(
+        req.id,
+        json!({
+            "report_text": report_text,
+            "log_lines": merged_logs,
+            "logs_dir_display": dir.display().to_string(),
+            "logs_bytes": logs_bytes,
+            "diagnostics": diag,
+        }),
+    )
+}
+
+fn handle_export_diagnostics_report(state: &UiAppState, req: &UiRpcRequest) -> UiRpcResponse {
+    let dir = logs_dir();
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        return UiRpcResponse::err(req.id, format!("创建日志目录失败: {err}"));
+    }
+    let cfg = state.snapshot_config();
+    let diag = query_live_diagnostics();
+    let merged_logs = read_merged_recent_logs(&dir, 200);
+    let report_text = build_diagnostics_report_text(&cfg, diag.as_ref(), &merged_logs);
+
+    let report_path = dir.join("dozewall-diagnostics.txt");
+    if let Err(err) = std::fs::write(&report_path, report_text.as_bytes()) {
+        ui_log(LogLevel::Error, &format!("导出诊断报告失败: {err}"));
+        return UiRpcResponse::err(req.id, format!("写入诊断报告文件失败: {err}"));
+    }
+    ui_log(LogLevel::Info, "已导出脱敏排障诊断报告 dozewall-diagnostics.txt");
+
+    if reveal_in_file_manager(&report_path).is_err() {
+        let _ = open_folder_in_file_manager(&dir);
+    }
+
+    UiRpcResponse::ok(
+        req.id,
+        json!({
+            "path_display": report_path.display().to_string(),
+            "logs_bytes": compute_logs_size_bytes(&dir),
+        }),
+    )
+}
+
+fn handle_open_logs_dir(req: &UiRpcRequest) -> UiRpcResponse {
+    let dir = logs_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    match open_folder_in_file_manager(&dir) {
+        Ok(()) => UiRpcResponse::ok(req.id, json!({ "ok": true })),
+        Err(err) => UiRpcResponse::err(req.id, err),
+    }
+}
+
+fn handle_clear_logs(req: &UiRpcRequest) -> UiRpcResponse {
+    let dir = logs_dir();
+    match clear_log_files(&dir) {
+        Ok(freed) => UiRpcResponse::ok(
+            req.id,
+            json!({
+                "freed_bytes": freed,
+                "logs_bytes": compute_logs_size_bytes(&dir),
+                "log_lines": Vec::<String>::new(),
+            }),
+        ),
+        Err(err) => UiRpcResponse::err(req.id, err),
+    }
 }

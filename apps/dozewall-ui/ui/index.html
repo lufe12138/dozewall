@@ -301,9 +301,26 @@
               </div>
             </div>
 
-            <div class="group-heading"><span>最近运行记录</span></div>
+            <div class="group-heading">
+              <span>诊断与运行日志</span>
+              <span class="tabular" id="diag-logs-meta" style="font-size:11.5px;color:var(--text-tertiary);font-weight:400;"></span>
+            </div>
             <div class="plate">
-              <div class="event-list" id="sleep-log-list"></div>
+              <div class="diag-log-toolbar">
+                <div class="segmented" id="diag-log-filter-seg" role="tablist" aria-label="日志筛选">
+                  <button class="seg-btn active" data-log-filter="all" type="button">全部</button>
+                  <button class="seg-btn" data-log-filter="issues" type="button">仅告警与错误</button>
+                  <button class="seg-btn" data-log-filter="daemon" type="button">后台守护</button>
+                  <button class="seg-btn" data-log-filter="ui" type="button">管理界面</button>
+                </div>
+                <div class="diag-log-actions">
+                  <button class="btn btn-primary" id="copy-diag-report-btn" type="button">一键复制诊断</button>
+                  <button class="btn btn-soft" id="export-diag-report-btn" type="button">导出报告</button>
+                  <button class="btn" id="open-logs-dir-btn" type="button">日志目录</button>
+                  <button class="btn btn-ghost" id="clear-logs-btn" type="button">清空</button>
+                </div>
+              </div>
+              <div class="diag-log-viewer" id="sleep-log-list"></div>
             </div>
           </section>
 

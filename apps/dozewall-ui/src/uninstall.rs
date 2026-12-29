@@ -106,6 +106,7 @@ fn remove_app_data_safely(data_dir: &Path) {
         "dozewalld.lock",
         "dozewalld.sock",
         "cache",
+        "logs",
         "updates",
         "wallpapers",
     ] {

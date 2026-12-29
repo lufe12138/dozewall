@@ -81,6 +81,12 @@
     syncServerFeedback: null,
     syncFormExpanded: null,
     syncPendingAutoPush: false,
+    logLines: [],
+    logReportText: "",
+    logsDirDisplay: "",
+    logsBytes: 0,
+    logFilter: "all",
+    logsLoadedOnce: false,
     selectedDisplayId: null,
     libraryFilter: "all",
     libraryQuery: "",
@@ -253,6 +259,9 @@
       (viewId === "general" && state.platform !== "macos")
     ) {
       refreshDaemonState();
+    }
+    if (viewId === "power") {
+      loadDiagnosticsBundle();
     }
   }
 
@@ -761,7 +770,7 @@
       $("#m-shared-vram").textContent = "0.0 MB";
       $("#m-daemon-note").textContent = "后台守护未运行";
       $("#m-worker-note").textContent = "未运行";
-      $("#sleep-log-list").innerHTML = `<div class="event-row"><span class="event-msg" style="color:var(--text-secondary);">启动后台守护后，这里会实时记录遮挡暂停、游戏显存释放与唤醒恢复日志。</span></div>`;
+      renderDiagnosticsLogList();
       return;
     }
 
@@ -799,22 +808,122 @@
       $("#m-gpu-note").textContent = first.gpu_name || first.engine_label;
     }
 
-    const events = diag.recent_events || [];
-    if (events.length === 0) {
-      $("#sleep-log-list").innerHTML = `<div class="event-row"><span class="event-msg" style="color:var(--text-secondary);">暂无运行状态切换记录</span></div>`;
-    } else {
-      $("#sleep-log-list").innerHTML = events
-        .map(
-          (ev) => `
-          <div class="event-row">
-            <span class="event-time">${escapeHtml(ev.time)}</span>
-            <span class="event-dot ${escapeHtml(ev.tone || "blue")}"></span>
-            <span class="event-msg">${escapeHtml(ev.message)}</span>
-            <span class="event-metric">${escapeHtml(ev.metric || "")}</span>
-          </div>`
-        )
-        .join("");
+    renderDiagnosticsLogList();
+  }
+
+  function parseLogLine(rawLine) {
+    const m = rawLine.match(/^\[([^\]]+)\]\s+\[(INFO|WARN|ERROR|FATAL)\]\s+\[([^\]]+)\]\s+(.*)$/);
+    if (!m) {
+      return { ts: "", level: "INFO", comp: "", msg: rawLine };
     }
+    return { ts: m[1], level: m[2], comp: m[3], msg: m[4] };
+  }
+
+  function formatLogBytes(bytes) {
+    if (!bytes || bytes <= 0) return "0 KB";
+    if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function renderDiagnosticsLogList() {
+    const metaEl = $("#diag-logs-meta");
+    if (metaEl) {
+      const total = state.logLines.length;
+      metaEl.textContent = state.logsLoadedOnce
+        ? `持久化滚动日志（自动脱敏 · 最多保留 4 MB）· 已加载 ${total} 条 · 占用 ${formatLogBytes(state.logsBytes)}`
+        : "正在读取本地持久化日志...";
+    }
+
+    $$("#diag-log-filter-seg .seg-btn").forEach((b) =>
+      b.classList.toggle("active", b.dataset.logFilter === state.logFilter)
+    );
+
+    const listEl = $("#sleep-log-list");
+    if (!listEl) return;
+
+    const parsed = state.logLines.map(parseLogLine);
+    const filtered = parsed.filter((item) => {
+      if (state.logFilter === "issues") {
+        return item.level === "WARN" || item.level === "ERROR" || item.level === "FATAL";
+      }
+      if (state.logFilter === "daemon") return item.comp === "dozewalld";
+      if (state.logFilter === "ui") return item.comp === "dozewall-ui";
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      const emptyHint =
+        state.logFilter === "issues"
+          ? "当前日志中没有告警或错误记录。"
+          : state.logsLoadedOnce
+          ? "暂无持久化运行日志；软件启停、切壁纸、同步与异常记录会自动写入本地滚动日志。"
+          : "正在读取本地持久化日志...";
+      listEl.innerHTML = `<div class="log-empty">${escapeHtml(emptyHint)}</div>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered
+      .map((item) => {
+        const cls = item.level.toLowerCase();
+        const shortTs = item.ts.length > 19 ? item.ts : item.ts.replace(/^\d{4}-/, "");
+        return `
+          <div class="log-line">
+            ${shortTs ? `<span class="log-ts">${escapeHtml(shortTs)}</span>` : ""}
+            <span class="log-badge ${escapeHtml(cls)}">${escapeHtml(item.level)}</span>
+            ${item.comp ? `<span class="log-comp">${escapeHtml(item.comp)}</span>` : ""}
+            <span class="log-msg">${escapeHtml(item.msg)}</span>
+          </div>`;
+      })
+      .join("");
+  }
+
+  async function loadDiagnosticsBundle() {
+    try {
+      const res = await invoke("get_diagnostics_bundle");
+      state.logLines = Array.isArray(res?.log_lines) ? res.log_lines : [];
+      state.logReportText = res?.report_text || "";
+      state.logsDirDisplay = res?.logs_dir_display || "";
+      state.logsBytes = Number(res?.logs_bytes || 0);
+      state.logsLoadedOnce = true;
+      if (res?.diagnostics) {
+        state.diagnostics = res.diagnostics;
+        state.daemonOnline = true;
+      }
+      if (state.activeView === "power") {
+        renderDiagnosticsLogList();
+      }
+      return res;
+    } catch (err) {
+      state.logsLoadedOnce = true;
+      if (state.activeView === "power") {
+        renderDiagnosticsLogList();
+      }
+      return null;
+    }
+  }
+
+  async function copyTextToClipboard(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {}
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch (_) {
+      ok = false;
+    }
+    document.body.removeChild(ta);
+    return ok;
   }
 
   // ==================== Extensions & Dynamic Sources ====================
@@ -1898,10 +2007,64 @@
     }
   });
 
-  // Power controls
+  // Power & Diagnostics controls
   $("#refresh-power-btn").addEventListener("click", async () => {
     await refreshDaemonState();
-    showToast("已刷新实时内存与显存占用");
+    await loadDiagnosticsBundle();
+    showToast("已刷新实时状态与持久化日志");
+  });
+
+  $$("#diag-log-filter-seg .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.logFilter = btn.dataset.logFilter || "all";
+      renderDiagnosticsLogList();
+    });
+  });
+
+  $("#copy-diag-report-btn").addEventListener("click", async () => {
+    const bundle = await loadDiagnosticsBundle();
+    const text = bundle?.report_text || state.logReportText;
+    if (!text) {
+      showToast("暂无可复制的诊断信息");
+      return;
+    }
+    const ok = await copyTextToClipboard(text);
+    showToast(
+      ok
+        ? "已复制完整诊断与脱敏日志，可直接粘贴用于反馈问题"
+        : "复制失败，请点击「导出报告」保存为文本文件"
+    );
+  });
+
+  $("#export-diag-report-btn").addEventListener("click", async () => {
+    try {
+      const res = await invoke("export_diagnostics_report");
+      if (typeof res?.logs_bytes === "number") state.logsBytes = res.logs_bytes;
+      await loadDiagnosticsBundle();
+      showToast("已导出脱敏排障报告 dozewall-diagnostics.txt");
+    } catch (err) {
+      showToast(`导出诊断报告失败：${err.message}`);
+    }
+  });
+
+  $("#open-logs-dir-btn").addEventListener("click", async () => {
+    try {
+      await invoke("open_logs_dir");
+    } catch (err) {
+      showToast(`打开日志目录失败：${err.message}`);
+    }
+  });
+
+  $("#clear-logs-btn").addEventListener("click", async () => {
+    try {
+      const res = await invoke("clear_logs");
+      state.logLines = [];
+      state.logsBytes = Number(res?.logs_bytes || 0);
+      renderDiagnosticsLogList();
+      showToast(`已清空本地日志文件（释放 ${formatLogBytes(res?.freed_bytes || 0)}）`);
+    } catch (err) {
+      showToast(`清空日志失败：${err.message}`);
+    }
   });
   $("#reattach-desktop-btn").addEventListener("click", async () => {
     try {

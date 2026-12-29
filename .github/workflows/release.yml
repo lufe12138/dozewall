@@ -183,7 +183,7 @@ jobs:
               "version": app_version,
               "tag": tag_name,
               "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "notes": f"DozeWall {tag_name}：新增 Windows「静态壁纸同步写入系统桌面（退出自动还原）」可选开关以兼容传统 GDI 截屏软件，同时优化静态壁纸全屏不拆窗与双端视频全屏 2 秒防抖。",
+              "notes": f"DozeWall {tag_name}：将「运行状态与内存体检」升级为「诊断与运行日志」，新增持久化自动脱敏滚动日志（封顶 4 MB）与崩溃记录钩子，支持界面按级别筛选、一键复制诊断信息与导出排障报告。",
               "release_url": f"https://github.com/{repo}/releases/tag/{tag_name}",
               "windows_x86_64": {
                   "installer_url": f"{release_base}/DozeWall-Setup-x86_64.exe",

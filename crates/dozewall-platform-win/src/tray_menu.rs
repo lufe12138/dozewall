@@ -223,7 +223,7 @@ fn build_menu_layout(state: &TrayMenuState, dpi: u32) -> (i32, i32, Vec<MenuRowL
             MenuRowKind::Action {
                 action: TrayMenuAction::ShowDiagnostics,
                 icon: MenuIcon::Diagnostics,
-                label: "运行状态与内存体检...",
+                label: "诊断与运行日志...",
                 danger: false,
             },
             35,

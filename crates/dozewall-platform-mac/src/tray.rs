@@ -212,7 +212,7 @@ mod mac_impl {
 
             let _open_item = add_action("打开壁纸管理中心...", sel!(onOpenManager:));
             let pause_item = add_action("暂停动态壁纸", sel!(onTogglePause:));
-            let _diag_item = add_action("查看实时内存体检...", sel!(onShowDiagnostics:));
+            let _diag_item = add_action("诊断与运行日志...", sel!(onShowDiagnostics:));
             menu.addItem(&NSMenuItem::separatorItem(mtm));
 
             let occlusion_item = add_action("窗口遮挡桌面时自动暂停", sel!(onToggleOcclusion:));

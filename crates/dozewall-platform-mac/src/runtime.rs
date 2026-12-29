@@ -160,6 +160,15 @@ pub fn try_attach_parent_console() {}
 
 /// 获取当前本地 `HH:MM:SS` 时间戳用于事件日志。
 pub fn local_time_hms() -> String {
+    let dt = local_datetime_ymdhms();
+    dt.split_whitespace()
+        .nth(1)
+        .unwrap_or("00:00:00")
+        .to_string()
+}
+
+/// 获取当前本地 `YYYY-MM-DD HH:MM:SS` 日期时间戳用于持久化滚动日志。
+pub fn local_datetime_ymdhms() -> String {
     #[cfg(unix)]
     {
         #[repr(C)]
@@ -185,11 +194,19 @@ pub fn local_time_hms() -> String {
             time(&raw mut now);
             let mut tm = std::mem::zeroed::<Tm>();
             if !localtime_r(&raw const now, &raw mut tm).is_null() {
-                return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+                return format!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    tm.tm_year + 1900,
+                    tm.tm_mon + 1,
+                    tm.tm_mday,
+                    tm.tm_hour,
+                    tm.tm_min,
+                    tm.tm_sec
+                );
             }
         }
     }
-    "00:00:00".to_string()
+    dozewall_core::logging::utc_datetime_ymdhms()
 }
 
 /// 返回本地当前时间距离今日 00:00 的分钟数（`0..1440`，供日夜定时切换扩展纯本地判断）。

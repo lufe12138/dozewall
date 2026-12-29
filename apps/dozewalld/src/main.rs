@@ -15,6 +15,7 @@ use dozewall_core::config::{AccentColor, AppConfig, DesktopIconPreferences, Them
 use dozewall_core::coordinator::WallpaperCoordinator;
 use dozewall_core::hotkeys::HotkeyAction;
 use dozewall_core::ipc::{DaemonEventEntry, DaemonResponse, UiToDaemonCommand};
+use dozewall_core::logging::{LogLevel, append_default_log, install_panic_log_hook};
 use dozewall_core::model::{
     DisplayId, RenderState, ScaleMode, WallpaperAsset, WallpaperKind,
 };
@@ -725,7 +726,7 @@ fn execute_tray_action<H, P>(
                 recent_events,
             );
             let report = format_diagnostics_report(&diag);
-            show_info_dialog("DozeWall 运行状态与内存体检", &report);
+            show_info_dialog("DozeWall 诊断与运行日志", &report);
         }
         DaemonTrayAction::ToggleOcclusionPause => {
             let mut next_policy = coordinator.power_policy();
@@ -800,6 +801,8 @@ fn execute_tray_action<H, P>(
 }
 
 fn main() -> ExitCode {
+    install_panic_log_hook("dozewalld");
+
     // 内部独立视频解码工作子进程入口（Windows 退出即 100% 归还显卡驱动内存与显存）
     if let Some(code) = maybe_run_video_worker_from_args() {
         return code;
@@ -1628,10 +1631,22 @@ fn main() -> ExitCode {
     if let Err(err) = loop_res {
         let msg = format!("事件循环异常退出: {err}");
         eprintln!("{msg}");
+        append_default_log(
+            "dozewalld",
+            LogLevel::Error,
+            &crate::platform::local_datetime_ymdhms(),
+            &msg,
+        );
         show_error_dialog("DozeWall 异常退出", &msg);
         return ExitCode::FAILURE;
     }
 
+    append_default_log(
+        "dozewalld",
+        LogLevel::Info,
+        &crate::platform::local_datetime_ymdhms(),
+        "后台守护已安全退出并恢复系统默认桌面",
+    );
     println!("已卸载壁纸并恢复系统默认桌面。");
     ExitCode::SUCCESS
 }

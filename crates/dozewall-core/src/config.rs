@@ -538,6 +538,11 @@ pub fn updates_download_dir() -> PathBuf {
     app_data_dir().join("updates")
 }
 
+/// 持久化滚动运行日志与导出诊断报告目录。
+pub fn logs_dir() -> PathBuf {
+    app_data_dir().join("logs")
+}
+
 impl AppConfig {
     /// 返回当前生效的壁纸存储目录（若用户自定义了有效路径则优先使用，否则回退默认目录）。
     pub fn effective_wallpapers_dir(&self) -> PathBuf {
