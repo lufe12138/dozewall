@@ -514,8 +514,11 @@ impl SubprocessVideoSession {
                                 }
                             }
                             WorkerEvent::FallbackNotice { reason } => {
-                                eprintln!(
-                                    "提示 [屏幕: {display_id}]: 视频子进程内 D3D11 零拷贝初始化未通过（{reason}），已自动回退至 MediaEngine"
+                                push_parent_signal(
+                                    &queue,
+                                    &display_id,
+                                    request_id,
+                                    RawMfEngineSignal::FallbackToMediaEngine { reason },
                                 );
                             }
                             WorkerEvent::Error { reason } => {
@@ -777,8 +780,9 @@ pub fn run_video_worker_process() -> Result<(), String> {
                             current_placement = Some(placement);
                             ready_emitted = false;
                             let path_buf = PathBuf::from(&path);
-                            let prefer_d3d =
-                                volume_percent == 0 && !placement.needs_layered_child;
+                            // 静音动态壁纸在所有 Windows 10/11（含 Win11 24H2+ 分层子窗口模式）均优先走极简 D3D11 零拷贝直出引擎；
+                            // 若显卡/编码不支持 DXVA 硬解或交换链初始化受限，会在首帧前自动回退至 MediaEngine 并写入持久日志。
+                            let prefer_d3d = volume_percent == 0;
 
                             if prefer_d3d {
                                 match D3dZeroCopyVideoSession::start_async(

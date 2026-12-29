@@ -1466,9 +1466,13 @@ fn build_diagnostics_report_text(
                     .gpu_non_local_usage_bytes
                     .map(|b| format!("{:.1} MB", bytes_to_mb_f64(b)))
                     .unwrap_or_else(|| "未知".to_string());
+                let pid_label = vm
+                    .worker_pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "未知".to_string());
                 lines.push(format!(
-                    "  解码子进程: PID {:?} | 内存={wpws} | 内核={} | 源分辨率={res} -> {}x{}",
-                    vm.worker_pid, vm.engine_label, vm.target_size.0, vm.target_size.1
+                    "  解码子进程: PID {pid_label} | 内存={wpws} | 内核={} | 源分辨率={res} -> {}x{}",
+                    vm.engine_label, vm.target_size.0, vm.target_size.1
                 ));
                 lines.push(format!(
                     "  显卡与显存: {} | 专用显存={local_v} | 共享显存={shared_v}",

@@ -40,6 +40,8 @@ pub enum LoadOutcome {
 pub enum RendererEventKind {
     /// 媒体流已可播放且画面节点已就绪。
     Ready,
+    /// 媒体引擎在初始化或播放期间触发了非致命提示（例如自动降级回退引擎），用于写入持久化排障日志。
+    Notice { message: String },
     /// 媒体流异步加载或解码期间发生错误。
     Failed { reason: String },
 }

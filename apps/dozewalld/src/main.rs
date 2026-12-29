@@ -31,7 +31,7 @@ use crate::platform::{
     PlatformTray, ProcessGuard, SingleInstanceGuard, SystemWallpaperSync,
     close_sibling_ui_windows, create_backend, host_mode_label, is_desktop_icons_hidden,
     is_system_dark_mode, local_minutes_of_day, maybe_run_video_worker_from_args,
-    query_process_memory_snapshot, request_quit, run_event_loop,
+    query_process_memory_snapshot, renderer_video_diagnostics, request_quit, run_event_loop,
     schedule_diagnostics_snapshot_ms, send_ipc_command, set_desktop_icons_hidden,
     set_double_click_toggle_enabled, show_error_dialog, show_info_dialog,
     shutdown_double_click_listener, spawn_sibling_executable, sync_double_click_foreground_state,
@@ -1204,13 +1204,25 @@ fn main() -> ExitCode {
             for ev in events {
                 match &ev.kind {
                     RendererEventKind::Ready => {
+                        let engine_badge =
+                            renderer_video_diagnostics(coordinator.renderer(), &ev.display_id)
+                                .map(|d| summarize_engine_badge(&d.engine_label))
+                                .unwrap_or_else(|| "硬件解码".to_string());
                         push_event(
                             &mut recent_events,
                             "green",
                             format!("视频引擎就绪并上屏 [{}]", ev.display_id),
-                            "零拷贝直出",
+                            engine_badge,
                         );
                         schedule_diagnostics_snapshot_ms(3000);
+                    }
+                    RendererEventKind::Notice { message } => {
+                        push_event(
+                            &mut recent_events,
+                            "amber",
+                            format!("视频引擎回退提示 [{}]: {message}", ev.display_id),
+                            "自动回退",
+                        );
                     }
                     RendererEventKind::Failed { reason } => {
                         push_event(
@@ -1651,9 +1663,40 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn summarize_engine_badge(engine_label: &str) -> String {
+    if engine_label.contains("D3D11") {
+        "D3D11 零拷贝".to_string()
+    } else if engine_label.contains("MediaEngine") {
+        "MediaEngine 全能引擎".to_string()
+    } else if engine_label.contains("AVFoundation") {
+        "AVFoundation 硬解".to_string()
+    } else if engine_label.trim().is_empty() {
+        "硬件解码".to_string()
+    } else {
+        engine_label.trim().to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summarize_engine_badge_reports_truthful_backend_name() {
+        assert_eq!(
+            summarize_engine_badge("D3D11 零拷贝直出 (IMFSourceReader + VideoProcessorBlt)"),
+            "D3D11 零拷贝"
+        );
+        assert_eq!(
+            summarize_engine_badge("MediaEngine 全能引擎 (IMFMediaEngine)"),
+            "MediaEngine 全能引擎"
+        );
+        assert_eq!(
+            summarize_engine_badge("AVFoundation 硬件解码 (AVQueuePlayer)"),
+            "AVFoundation 硬解"
+        );
+        assert_eq!(summarize_engine_badge(""), "硬件解码");
+    }
 
     #[test]
     fn auto_detects_video_and_image_extensions() {

@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Direct3D11::{
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Dxgi::{
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
-    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1, IDXGIAdapter3, IDXGIDevice,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter1, IDXGIAdapter3, IDXGIDevice, IDXGIDevice1,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::Media::MediaFoundation::{
@@ -340,6 +340,11 @@ impl MfVideoSession {
                     .cast()
                     .map_err(|e| PlatformError::new(format!("查询 ID3D11Multithread 失败: {e}")))?;
                 let _ = multithread.SetMultithreadProtected(true);
+
+                // 即使回退至 MediaEngine 兜底路径，也收紧最大呈递排队帧数以减轻核显 UMA 显存与带宽压力
+                if let Ok(dxgi_dev1) = d3d_device.cast::<IDXGIDevice1>() {
+                    let _ = dxgi_dev1.SetMaximumFrameLatency(1);
+                }
 
                 // 4. 绑定 DXGI 设备管理器以启用显卡硬件解码与零拷贝输出
                 let mut reset_token = 0u32;

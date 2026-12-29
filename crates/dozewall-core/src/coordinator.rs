@@ -164,6 +164,9 @@ where
         }
 
         match event.kind {
+            RendererEventKind::Notice { .. } => {
+                // 非致命运行提示（如引擎回退说明）不影响加载状态机，交由外层守护记录持久化日志
+            }
             RendererEventKind::Ready => {
                 let target_state = {
                     let slot = self
@@ -1713,6 +1716,52 @@ mod tests {
             ResourceState::Released
         );
         assert!(!coordinator.renderer.states.contains_key(&dev_a));
+    }
+
+    #[test]
+    fn renderer_notice_does_not_interrupt_pending_async_video_load() {
+        let dev_a = DisplayId::new("win-path:main-a");
+        let host = FakeHost {
+            displays: vec![make_display("win-path:main-a", 1, 0, 2560, 1600, true)],
+            ..Default::default()
+        };
+        let renderer = FakeRenderer {
+            async_video_mode: true,
+            ..Default::default()
+        };
+        let mut coordinator =
+            WallpaperCoordinator::new(host, renderer, FakeProbe::default(), PowerPolicy::default());
+        coordinator.handle_command(UiToDaemonCommand::SetWallpaper {
+            display_id: dev_a.clone(),
+            asset: video_asset("4k.mp4"),
+        });
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).resource_state,
+            ResourceState::Loading { request_id: 1 }
+        );
+
+        // 回退告警通知到达期间，加载状态机必须仍保持 Loading 等待后续 Ready
+        coordinator.handle_renderer_event(RendererAsyncEvent {
+            display_id: dev_a.clone(),
+            request_id: 1,
+            kind: RendererEventKind::Notice {
+                message: "D3D11 零拷贝回退至 MediaEngine".to_string(),
+            },
+        });
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).resource_state,
+            ResourceState::Loading { request_id: 1 }
+        );
+
+        coordinator.handle_renderer_event(RendererAsyncEvent {
+            display_id: dev_a.clone(),
+            request_id: 1,
+            kind: RendererEventKind::Ready,
+        });
+        assert_eq!(
+            query_snapshot(&mut coordinator, &dev_a).resource_state,
+            ResourceState::Ready
+        );
     }
 
     #[test]

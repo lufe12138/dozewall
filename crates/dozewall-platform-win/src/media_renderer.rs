@@ -140,7 +140,28 @@ impl WinMediaRenderer {
                             active.sync_video_viewport(placement);
                         }
                     }
-                    RawMfEngineSignal::Ended | RawMfEngineSignal::FallbackToMediaEngine { .. } => {}
+                    RawMfEngineSignal::Ended => {}
+                    RawMfEngineSignal::FallbackToMediaEngine { reason } => {
+                        let matches_slot = slots
+                            .pending
+                            .as_ref()
+                            .is_some_and(|p| p.request_id == item.request_id)
+                            || slots
+                                .active
+                                .as_ref()
+                                .is_some_and(|a| a.request_id == item.request_id);
+                        if matches_slot {
+                            out.push(RendererAsyncEvent {
+                                display_id: item.display_id,
+                                request_id: item.request_id,
+                                kind: RendererEventKind::Notice {
+                                    message: format!(
+                                        "D3D11 零拷贝直出引擎初始化受限（{reason}），已自动回退至 MediaEngine"
+                                    ),
+                                },
+                            });
+                        }
+                    }
                     RawMfEngineSignal::Error { code, hresult } => {
                         let reason = format!(
                             "Windows MediaEngine 视频解码错误 (code={code}, hr=0x{hresult:08X})"

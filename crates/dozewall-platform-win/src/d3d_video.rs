@@ -40,7 +40,7 @@ use crate::runtime::notify_main_loop_media_event;
 use crate::surface_registry::HostMountPlacement;
 
 #[cfg(target_os = "windows")]
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 #[cfg(target_os = "windows")]
@@ -49,13 +49,14 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_VIDEO_COLOR,
     D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Multithread, ID3D11Resource, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
-    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
-    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_NORMAL,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Resource, ID3D11Texture2D,
+    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
+    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+    ID3D11VideoProcessorOutputView,
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -91,6 +92,11 @@ use windows::Win32::System::Com::StructuredStorage::{
 #[cfg(target_os = "windows")]
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 #[cfg(target_os = "windows")]
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, INFINITE,
+    ResetEvent, SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
+};
+#[cfg(target_os = "windows")]
 use windows::Win32::System::Variant::VT_I8;
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -112,11 +118,45 @@ struct WorkerControl {
     viewport_dirty: bool,
 }
 
+/// RAII 托管的 Win32 内核对象句柄（用于事件与高精度可等待定时器），确保离开作用域时自动关闭不泄露。
+#[cfg(target_os = "windows")]
+struct OwnedKernelHandle(HANDLE);
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for OwnedKernelHandle {}
+#[cfg(target_os = "windows")]
+unsafe impl Sync for OwnedKernelHandle {}
+
+#[cfg(target_os = "windows")]
+impl Drop for OwnedKernelHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 struct SharedWorkerState {
     ctrl: Mutex<WorkerControl>,
     wake: Condvar,
+    /// 与 `ctrl` 互斥锁配合，用于在高精度可等待定时器休眠期间实现毫秒级中断唤醒。
+    wake_event: Option<OwnedKernelHandle>,
     diagnostics: Mutex<VideoDiagnostics>,
+}
+
+#[cfg(target_os = "windows")]
+impl SharedWorkerState {
+    fn notify_worker(&self) {
+        self.wake.notify_all();
+        if let Some(ev) = &self.wake_event {
+            unsafe {
+                let _ = SetEvent(ev.0);
+            }
+        }
+    }
 }
 
 /// 后台工作线程 RAII COM 守卫，确保线程退出时必定执行 `CoUninitialize`。
@@ -191,6 +231,10 @@ impl D3dZeroCopyVideoSession {
         let video_hwnd = create_hidden_video_child_window(&placement)?;
         let video_hwnd_raw = video_hwnd.0 as isize;
 
+        let wake_event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+            .ok()
+            .map(OwnedKernelHandle);
+
         let shared = Arc::new(SharedWorkerState {
             ctrl: Mutex::new(WorkerControl {
                 stop: false,
@@ -202,6 +246,7 @@ impl D3dZeroCopyVideoSession {
                 viewport_dirty: false,
             }),
             wake: Condvar::new(),
+            wake_event,
             diagnostics: Mutex::new(VideoDiagnostics {
                 engine_label: ENGINE_LABEL.to_string(),
                 target_size: (placement.width, placement.height),
@@ -267,7 +312,7 @@ impl D3dZeroCopyVideoSession {
             ctrl.target_width = placement.width;
             ctrl.target_height = placement.height;
             ctrl.viewport_dirty = true;
-            self.shared.wake.notify_all();
+            self.shared.notify_worker();
         }
     }
 
@@ -292,7 +337,7 @@ impl D3dZeroCopyVideoSession {
     pub fn play(&mut self) -> Result<(), PlatformError> {
         if let Ok(mut ctrl) = self.shared.ctrl.lock() {
             ctrl.paused = false;
-            self.shared.wake.notify_all();
+            self.shared.notify_worker();
         }
         Ok(())
     }
@@ -300,7 +345,7 @@ impl D3dZeroCopyVideoSession {
     pub fn pause(&self) -> Result<(), PlatformError> {
         if let Ok(mut ctrl) = self.shared.ctrl.lock() {
             ctrl.paused = true;
-            self.shared.wake.notify_all();
+            self.shared.notify_worker();
         }
         Ok(())
     }
@@ -312,7 +357,7 @@ impl Drop for D3dZeroCopyVideoSession {
         if let Ok(mut ctrl) = self.shared.ctrl.lock() {
             ctrl.stop = true;
             ctrl.paused = false;
-            self.shared.wake.notify_all();
+            self.shared.notify_worker();
         }
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
@@ -460,6 +505,10 @@ fn run_video_worker(
     refresh_diagnostics(&pipeline, &shared);
     push_signal(&queue, &display_id, request_id, RawMfEngineSignal::CanPlay);
 
+    // 优先使用 Win10 1803+ / Win11 单进程高精度可等待定时器（0.5ms 精度且零全局耗电），
+    // 彻底消除 Windows 11 下 Condvar::wait_timeout 默认 15.6ms 时钟颗粒度造成的 30/60fps 规律性卡顿。
+    let frame_timer = create_frame_pacing_timer();
+
     let mut loop_origin: Option<(Instant, i64)> = None;
     let mut frames_in_current_loop: u64 = 1;
     let mut last_diag_refresh = Instant::now();
@@ -542,31 +591,24 @@ fn run_video_worker(
                 sample,
                 timestamp_100ns,
             }) => {
-                // 3. 按视频原生 PTS 时间戳精准节拍休眠（使用 Condvar 可毫秒级响应暂停/退出）
+                // 3. 按视频原生 PTS 时间戳高精度节拍休眠（支持事件中断，暂停/退出毫秒级响应）
                 let wait_dur = compute_frame_wait(
                     &mut loop_origin,
                     timestamp_100ns,
                     pipeline.format.fallback_frame_duration(),
                 );
                 if !wait_dur.is_zero() {
-                    let ctrl = match shared.ctrl.lock() {
-                        Ok(g) => g,
-                        Err(_) => break,
-                    };
-                    if ctrl.stop {
-                        break;
-                    }
-                    let (ctrl_after, _) = match shared.wake.wait_timeout(ctrl, wait_dur) {
-                        Ok(res) => res,
-                        Err(_) => break,
-                    };
-                    if ctrl_after.stop {
-                        break;
-                    }
-                    if ctrl_after.paused {
-                        drop(sample);
-                        loop_origin = None;
-                        continue;
+                    match wait_for_frame_deadline(&shared, frame_timer.as_ref(), wait_dur) {
+                        FrameWaitOutcome::Proceed => {}
+                        FrameWaitOutcome::Paused => {
+                            drop(sample);
+                            loop_origin = None;
+                            continue;
+                        }
+                        FrameWaitOutcome::Stop => {
+                            drop(sample);
+                            break;
+                        }
                     }
                 }
 
@@ -600,6 +642,95 @@ fn run_video_worker(
                 break;
             }
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+enum FrameWaitOutcome {
+    Proceed,
+    Paused,
+    Stop,
+}
+
+#[cfg(target_os = "windows")]
+fn create_frame_pacing_timer() -> Option<OwnedKernelHandle> {
+    unsafe {
+        CreateWaitableTimerExW(
+            None,
+            PCWSTR::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS.0,
+        )
+        .or_else(|_| CreateWaitableTimerExW(None, PCWSTR::null(), 0, TIMER_ALL_ACCESS.0))
+        .ok()
+        .map(OwnedKernelHandle)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_frame_deadline(
+    shared: &SharedWorkerState,
+    timer: Option<&OwnedKernelHandle>,
+    wait_dur: Duration,
+) -> FrameWaitOutcome {
+    if let (Some(timer), Some(wake_event)) = (timer, shared.wake_event.as_ref()) {
+        {
+            let Ok(ctrl) = shared.ctrl.lock() else {
+                return FrameWaitOutcome::Stop;
+            };
+            if ctrl.stop {
+                return FrameWaitOutcome::Stop;
+            }
+            if ctrl.paused {
+                return FrameWaitOutcome::Paused;
+            }
+            // 在持有 ctrl 互斥锁期间复位事件，确保释放锁后任何 pause/stop/resize 都会立即唤醒等待
+            unsafe {
+                let _ = ResetEvent(wake_event.0);
+            }
+        }
+
+        let ticks_100ns = (wait_dur.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let due_time = -ticks_100ns;
+        let armed = unsafe {
+            SetWaitableTimer(timer.0, &raw const due_time, 0, None, None, false).is_ok()
+        };
+        if armed {
+            let handles = [wake_event.0, timer.0];
+            unsafe {
+                let _ = WaitForMultipleObjects(&handles, false, INFINITE);
+            }
+            let Ok(ctrl) = shared.ctrl.lock() else {
+                return FrameWaitOutcome::Stop;
+            };
+            if ctrl.stop {
+                return FrameWaitOutcome::Stop;
+            }
+            if ctrl.paused {
+                return FrameWaitOutcome::Paused;
+            }
+            return FrameWaitOutcome::Proceed;
+        }
+    }
+
+    let Ok(ctrl) = shared.ctrl.lock() else {
+        return FrameWaitOutcome::Stop;
+    };
+    if ctrl.stop {
+        return FrameWaitOutcome::Stop;
+    }
+    if ctrl.paused {
+        return FrameWaitOutcome::Paused;
+    }
+    let Ok((ctrl_after, _)) = shared.wake.wait_timeout(ctrl, wait_dur) else {
+        return FrameWaitOutcome::Stop;
+    };
+    if ctrl_after.stop {
+        FrameWaitOutcome::Stop
+    } else if ctrl_after.paused {
+        FrameWaitOutcome::Paused
+    } else {
+        FrameWaitOutcome::Proceed
     }
 }
 
@@ -1071,7 +1202,20 @@ fn create_video_processor(
             },
         };
         video_context.VideoProcessorSetOutputBackgroundColor(&vp, false, &raw const black_bg);
-        // 关闭显卡驱动默认的自动降噪/锐化后处理，降低显卡功耗并保持画面原色一致（与 Chromium/Firefox 一致）
+        // 显式声明逐行帧格式与 1:1 正常输出速率，并关闭显卡驱动默认的自动降噪/锐化/反交错后处理，
+        // 避免 AMD 核显 VideoProcessor 额外消耗显存带宽与算力，同时保持画面原色一致。
+        video_context.VideoProcessorSetStreamFrameFormat(
+            &vp,
+            0,
+            D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        );
+        video_context.VideoProcessorSetStreamOutputRate(
+            &vp,
+            0,
+            D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_NORMAL,
+            false,
+            None,
+        );
         video_context.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
 
         if let Ok(vc1) = video_context.cast::<ID3D11VideoContext1>() {
